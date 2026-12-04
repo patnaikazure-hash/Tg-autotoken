@@ -282,7 +282,10 @@ public class BotService extends Service {
         try {
             java.util.Map<String, JSONObject> allEntries =
                     FirebaseHelper.readAllInboxEntries(config.getFirebaseUrl());
-            if (allEntries.isEmpty()) return;
+            if (allEntries.isEmpty()) {
+                if (lastInboxRawTs == -1) lastInboxRawTs = 0; // exit drain mode even when inbox is empty
+                return;
+            }
 
             // Sort entries by rawTs ascending (oldest first), push key as tiebreaker
             java.util.List<java.util.Map.Entry<String, JSONObject>> sorted =
