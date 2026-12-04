@@ -786,21 +786,33 @@ public class BotService extends Service {
                 bot.sendMessage(chatId, sb.toString());
             }
 
-            // 2. Also scan webhookEvent to see what's inside it
-            String encodedDevice;
-            try {
-                encodedDevice = java.net.URLEncoder.encode(
-                        config.getDeviceId(),
-                        java.nio.charset.StandardCharsets.UTF_8.name());
-            } catch (Exception e) {
-                encodedDevice = config.getDeviceId();
+            // 2. Scan profex_incoming (most likely path for received SMS)
+            String[] candidatePaths = {"profex_incoming", "messages"};
+            for (String path : candidatePaths) {
+                String candUrl = baseUrl + "/" + path + ".json?shallow=true";
+                okhttp3.Request req2 = new okhttp3.Request.Builder().url(candUrl).get().build();
+                try (okhttp3.Response resp2 = client.newCall(req2).execute()) {
+                    String raw2 = resp2.body() != null ? resp2.body().string() : "null";
+                    if (!raw2.equals("null") && !raw2.isEmpty() && !raw2.equals("{}")) {
+                        // Show first entry structure to confirm it's SMS data
+                        bot.sendMessage(chatId,
+                                "📂 <b>" + path + "</b> (shallow):\n<code>"
+                                + raw2.substring(0, Math.min(raw2.length(), 800)) + "</code>");
+                    } else {
+                        bot.sendMessage(chatId, "📂 <code>" + path + "</code> → empty/null");
+                    }
+                }
             }
-            String webhookUrl = baseUrl + "/clients/" + encodedDevice + "/webhookEvent.json?shallow=true";
-            okhttp3.Request req2 = new okhttp3.Request.Builder().url(webhookUrl).get().build();
-            try (okhttp3.Response resp2 = client.newCall(req2).execute()) {
-                String raw2 = resp2.body() != null ? resp2.body().string() : "null";
-                if (!raw2.equals("null") && !raw2.isEmpty()) {
-                    bot.sendMessage(chatId, "📂 <b>webhookEvent contents:</b>\n<code>" + raw2 + "</code>");
+
+            // 3. Also peek one real entry from profex_incoming to see field names
+            String peekUrl = baseUrl + "/profex_incoming.json?orderBy=\"$key\"&limitToLast=1";
+            okhttp3.Request req3 = new okhttp3.Request.Builder().url(peekUrl).get().build();
+            try (okhttp3.Response resp3 = client.newCall(req3).execute()) {
+                String raw3 = resp3.body() != null ? resp3.body().string() : "null";
+                if (!raw3.equals("null") && !raw3.isEmpty() && !raw3.equals("{}")) {
+                    bot.sendMessage(chatId,
+                            "🔍 <b>profex_incoming last entry:</b>\n<code>"
+                            + raw3.substring(0, Math.min(raw3.length(), 1000)) + "</code>");
                 }
             }
 
