@@ -62,13 +62,15 @@ public class BotService extends Service {
 
     private long processedCount = 0;
     /**
-     * Tracks the cutoff for inbox forwarding (rawTs of last forwarded SMS).
-     * -1 means "first poll — drain existing entries silently, don't forward".
-     * 0  means "not yet started".
+     * Set of composite keys (bucketKey:pushKey) that existed in Firebase when
+     * the session started. These are skipped (not forwarded) — only new entries
+     * arriving AFTER session start get forwarded.
+     * null = session not started yet.
+     * empty set = session started, inbox was empty at start.
      */
-    private long lastInboxRawTs = 0;
-    /** Tracks the push key of last forwarded SMS (fallback when rawTs==0). */
-    private String lastInboxPushKey = "";
+    private java.util.Set<String> seenInboxKeys = null;
+    /** True if first inbox poll hasn't happened yet — need to snapshot existing keys. */
+    private boolean inboxNeedsDrain = false;
     private final SimpleDateFormat timeFmt =
             new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
 
@@ -168,10 +170,9 @@ public class BotService extends Service {
         sessionActive.set(true);
         config.setSessionRunning(true);
         processedCount = 0;
-        // Mark inbox as "needs drain" — first poll will silently delete all existing
-        // entries without forwarding them. Only SMS arriving after that are forwarded.
-        lastInboxRawTs = -1;
-        lastInboxPushKey = "";
+        // Reset inbox tracking — first poll will snapshot existing keys and skip them.
+        seenInboxKeys  = null;
+        inboxNeedsDrain = true;
 
         if (!wakeLock.isHeld()) wakeLock.acquire();
 
@@ -282,73 +283,33 @@ public class BotService extends Service {
         try {
             java.util.Map<String, JSONObject> allEntries =
                     FirebaseHelper.readAllInboxEntries(config.getFirebaseUrl());
-            if (allEntries.isEmpty()) {
-                if (lastInboxRawTs == -1) lastInboxRawTs = 0; // exit drain mode even when inbox is empty
-                return;
+
+            // --- DRAIN (first poll after session start) ---
+            // Snapshot all keys that already exist so we can skip them.
+            // We do NOT forward or delete them — just remember their keys.
+            if (inboxNeedsDrain) {
+                seenInboxKeys  = new java.util.HashSet<>(allEntries.keySet());
+                inboxNeedsDrain = false;
+                log("📋 Inbox drain: " + seenInboxKeys.size() + " existing entries marked as seen");
+                return; // nothing to forward on this poll
             }
 
-            // Sort entries by rawTs ascending (oldest first), push key as tiebreaker
-            java.util.List<java.util.Map.Entry<String, JSONObject>> sorted =
-                    new java.util.ArrayList<>(allEntries.entrySet());
-            sorted.sort((a, b) -> {
-                long tsA = a.getValue().optLong("rawTs", 0);
-                long tsB = b.getValue().optLong("rawTs", 0);
-                if (tsA != tsB) return Long.compare(tsA, tsB);
-                // rawTs equal or missing — fall back to push key (lexicographic = time-ordered)
-                String pkA = a.getKey().contains(":") ? a.getKey().split(":", 2)[1] : a.getKey();
-                String pkB = b.getKey().contains(":") ? b.getKey().split(":", 2)[1] : b.getKey();
-                return pkA.compareTo(pkB);
-            });
+            if (allEntries.isEmpty()) return;
 
-            // lastInboxRawTs == -1 means "first poll after session start — set watermark,
-            // do NOT forward existing entries, do NOT delete them either.
-            // SAM Panel auto-deletes delivered entries; we just skip anything that was
-            // already sitting there when the session started."
-            boolean drainOnly = (lastInboxRawTs == -1);
-
-            // On drain: find the highest watermark among all existing entries so we
-            // can skip them on the very next poll. We do NOT delete — we just remember.
-            if (drainOnly) {
-                long maxTs = 0;
-                String maxPushKey = "";
-                for (java.util.Map.Entry<String, JSONObject> entry : sorted) {
-                    String compositeKey = entry.getKey();
-                    long rawTs = entry.getValue().optLong("rawTs", 0);
-                    String pushKey = compositeKey.contains(":")
-                            ? compositeKey.split(":", 2)[1] : compositeKey;
-                    if (rawTs > maxTs) maxTs = rawTs;
-                    if (pushKey.compareTo(maxPushKey) > 0) maxPushKey = pushKey;
-                    log("🗑 Drain watermark SMS (rawTs=" + rawTs + ") — skipping");
-                }
-                lastInboxRawTs   = maxTs;   // 0 if none had rawTs, >0 otherwise
-                lastInboxPushKey = maxPushKey;
-                return;
-            }
+            // --- NORMAL POLL ---
+            if (seenInboxKeys == null) seenInboxKeys = new java.util.HashSet<>();
 
             String ownerDm = config.getOwnerChatId();
             if (ownerDm.isEmpty()) ownerDm = config.getChannelId();
 
-            long maxTs = lastInboxRawTs;
-            String maxPushKey = lastInboxPushKey;
-
-            for (java.util.Map.Entry<String, JSONObject> entry : sorted) {
+            for (java.util.Map.Entry<String, JSONObject> entry : allEntries.entrySet()) {
                 String compositeKey = entry.getKey();
+
+                // Skip if this entry existed before the session started
+                if (seenInboxKeys.contains(compositeKey)) continue;
+
+                // New entry — forward it
                 JSONObject sms = entry.getValue();
-                long rawTs = sms.optLong("rawTs", 0);
-                String pushKey = compositeKey.contains(":")
-                        ? compositeKey.split(":", 2)[1] : compositeKey;
-
-                // Skip entries already seen: compare by rawTs, push key as fallback
-                if (rawTs > 0 && lastInboxRawTs > 0) {
-                    if (rawTs < lastInboxRawTs) continue;
-                    if (rawTs == lastInboxRawTs && !lastInboxPushKey.isEmpty()
-                            && pushKey.compareTo(lastInboxPushKey) <= 0) continue;
-                } else if (rawTs == 0 && !lastInboxPushKey.isEmpty()
-                        && pushKey.compareTo(lastInboxPushKey) <= 0) {
-                    continue; // no rawTs — use push key ordering
-                }
-
-                // Forward to owner DM
                 if (!ownerDm.isEmpty()) {
                     String from = sms.optString("sender", sms.optString("from", "?"));
                     String body = sms.optString("text",   sms.optString("message", sms.optString("body", "?")));
@@ -362,19 +323,13 @@ public class BotService extends Service {
                           + (time.isEmpty() ? "" : "🕐  Time    : " + time + "\n");
 
                     bot.sendMessage(ownerDm, notice);
-                    log("📩 Inbox SMS from " + from + " forwarded (rawTs=" + rawTs + ")");
+                    log("📩 Inbox SMS from " + from + " forwarded");
                 }
 
-                // Track watermark
-                if (rawTs > maxTs) maxTs = rawTs;
-                if (pushKey.compareTo(maxPushKey) > 0) maxPushKey = pushKey;
-
-                // Delete from Firebase so it doesn't re-appear
+                // Mark as seen and delete from Firebase
+                seenInboxKeys.add(compositeKey);
                 FirebaseHelper.deleteInboxEntry(config.getFirebaseUrl(), compositeKey);
             }
-
-            lastInboxRawTs   = Math.max(maxTs, lastInboxRawTs);
-            lastInboxPushKey = maxPushKey;
 
         } catch (Exception e) {
             // Silently ignore read errors — profex_incoming may not exist yet
