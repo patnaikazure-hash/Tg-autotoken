@@ -441,104 +441,106 @@ public class BotService extends Service {
 
     // ── Keyboard button text matcher ──────────────────────────────────────────
 
+    /** Strip Unicode variation selectors (e.g. U+FE0F) so emoji comparisons
+     *  are robust regardless of whether Telegram includes them. */
+    private static String normalizeBtn(String text) {
+        return text == null ? "" : text.replaceAll("\\uFE0F", "").trim();
+    }
+
     private boolean isKeyboardButton(String text) {
-        return text.equals("🔥 Add Firebase")
-            || text.equals("⚙️ Setup Firebase")
-            || text.equals("📢 Add Channel")
-            || text.equals("📲 Set Device ID")
-            || text.startsWith("📶 SIM")
-            || text.equals("▶️ Start Session")
-            || text.equals("⏹ Stop Session")
-            || text.equals("📊 Status")
-            || text.equals("🗑️ Delete Firebase")
-            || text.equals("📖 Guide");
+        String t = normalizeBtn(text);
+        return t.equals("🔥 Add Firebase")
+            || t.equals("⚙ Setup Firebase")
+            || t.equals("📢 Add Channel")
+            || t.equals("📲 Set Device ID")
+            || t.startsWith("📶 SIM")
+            || t.contains("Start Session")
+            || t.contains("Stop Session")
+            || t.equals("📊 Status")
+            || t.contains("Delete Firebase")
+            || t.equals("📖 Guide");
     }
 
     // ── Reply-keyboard button handler ─────────────────────────────────────────
 
-    private void handleButtonText(String chatId, String text) {
-        switch (text) {
+    private void handleButtonText(String chatId, String rawText) {
+        // Normalise: strip variation selectors so emoji matching is reliable
+        String text = normalizeBtn(rawText);
 
-            case "🔥 Add Firebase":
-            case "⚙️ Setup Firebase":
-                awaitingInput.put(chatId, AWAIT_FIREBASE);
-                bot.sendMessage(chatId,
-                        "🔥 <b>Set Firebase URL</b>\n\n"
-                      + "Send me the Firebase Realtime Database base URL.\n"
-                      + "Example:\n"
-                      + "<code>https://your-project-default-rtdb.firebaseio.com</code>");
-                break;
-
-            case "📢 Add Channel":
-                awaitingInput.put(chatId, AWAIT_CHANNEL);
-                bot.sendMessage(chatId,
-                        "📢 <b>Link a Telegram Channel</b>\n\n"
-                      + "1️⃣ Add this bot as <b>Admin</b> to your channel\n"
-                      + "2️⃣ Send me the channel username or numeric ID.\n\n"
-                      + "Examples:\n"
-                      + "• <code>@mychannel</code>\n"
-                      + "• <code>-1001234567890</code>\n\n"
-                      + "Once linked, every message posted to that channel "
-                      + "will be automatically processed.");
-                break;
-
-            case "📲 Set Device ID":
-                awaitingInput.put(chatId, AWAIT_DEVICE);
-                bot.sendMessage(chatId,
-                        "📲 <b>Set Device ID</b>\n\n"
-                      + "Send me the Device ID registered in your Firebase.\n"
-                      + "Example: <code>device_abc123</code>");
-                break;
-
-            default:
-                if (text.startsWith("📶 SIM")) {
-                    // Button shows current SIM — tap toggles to the OTHER one
-                    int currentSim = text.contains("2") ? 2 : 1;
-                    int newSim = (currentSim == 1) ? 2 : 1;
-                    config.setSim(newSim);
-                    log("📶 SIM toggled to " + newSim);
-                    sendMainMenu(chatId, "✅ Switched to SIM " + newSim + ".");
-                    return;
-                }
-                break;
-
-            case "▶️ Start Session":
-                startSession(chatId);  // always pass chatId — guard handles already-running
-                break;
-
-            case "⏹ Stop Session":
-                bot.sendMessage(chatId, "⏹ Stopping session…",
-                        TelegramBot.mainKeyboard(config.getSim(), false));
-                stopSession();
-                break;
-
-            case "📊 Status":
-                sendMainMenu(chatId, null);
-                break;
-
-            case "🗑️ Delete Firebase":
-                config.setFirebaseUrl("");
-                config.setDeviceId("");
-                log("🗑️ Firebase config cleared");
-                sendMainMenu(chatId, "🗑️ Firebase URL and Device ID cleared.");
-                break;
-
-            case "📖 Guide":
-                bot.sendMessage(chatId,
-                        "📖 <b>How to use Tg AutoToken</b>\n\n"
-                      + "1️⃣ Tap <b>🔥 Add Firebase</b> and send your Firebase URL\n"
-                      + "2️⃣ Tap <b>📲 Set Device ID</b> and send your Device ID\n"
-                      + "3️⃣ Select SIM slot with the <b>📶 SIM</b> button\n"
-                      + "4️⃣ Tap <b>▶️ Start Session</b>\n"
-                      + "5️⃣ Forward SMS/token messages into this chat\n\n"
-                      + "<b>Supported formats:</b>\n"
-                      + "• 📱 BYPASS SMS\n"
-                      + "• 📩 Intercepted SMS\n"
-                      + "• 🔑 SkillX Token\n"
-                      + "• 📶 Airtel Token\n"
-                      + "• Standard OTP SMS",
-                        TelegramBot.mainKeyboard(config.getSim(), sessionActive.get()));
-                break;
+        if (text.contains("Start Session")) {
+            startSession(chatId);
+            return;
+        }
+        if (text.contains("Stop Session")) {
+            bot.sendMessage(chatId, "⏹ Stopping session…",
+                    TelegramBot.mainKeyboard(config.getSim(), false));
+            stopSession();
+            return;
+        }
+        if (text.startsWith("📶 SIM")) {
+            int currentSim = text.contains("2") ? 2 : 1;
+            int newSim = (currentSim == 1) ? 2 : 1;
+            config.setSim(newSim);
+            log("📶 SIM toggled to " + newSim);
+            sendMainMenu(chatId, "✅ Switched to SIM " + newSim + ".");
+            return;
+        }
+        if (text.equals("📊 Status")) {
+            sendMainMenu(chatId, null);
+            return;
+        }
+        if (text.contains("Add Firebase") || text.contains("Setup Firebase")) {
+            awaitingInput.put(chatId, AWAIT_FIREBASE);
+            bot.sendMessage(chatId,
+                    "🔥 <b>Set Firebase URL</b>\n\n"
+                  + "Send me the Firebase Realtime Database base URL.\n"
+                  + "Example:\n"
+                  + "<code>https://your-project-default-rtdb.firebaseio.com</code>");
+            return;
+        }
+        if (text.equals("📢 Add Channel")) {
+            awaitingInput.put(chatId, AWAIT_CHANNEL);
+            bot.sendMessage(chatId,
+                    "📢 <b>Link a Telegram Channel</b>\n\n"
+                  + "1️⃣ Add this bot as <b>Admin</b> to your channel\n"
+                  + "2️⃣ Send me the channel username or numeric ID.\n\n"
+                  + "Examples:\n"
+                  + "• <code>@mychannel</code>\n"
+                  + "• <code>-1001234567890</code>\n\n"
+                  + "Once linked, every message posted to that channel "
+                  + "will be automatically processed.");
+            return;
+        }
+        if (text.equals("📲 Set Device ID")) {
+            awaitingInput.put(chatId, AWAIT_DEVICE);
+            bot.sendMessage(chatId,
+                    "📲 <b>Set Device ID</b>\n\n"
+                  + "Send me the Device ID registered in your Firebase.\n"
+                  + "Example: <code>device_abc123</code>");
+            return;
+        }
+        if (text.contains("Delete Firebase")) {
+            config.setFirebaseUrl("");
+            config.setDeviceId("");
+            log("🗑️ Firebase config cleared");
+            sendMainMenu(chatId, "🗑️ Firebase URL and Device ID cleared.");
+            return;
+        }
+        if (text.equals("📖 Guide")) {
+            bot.sendMessage(chatId,
+                    "📖 <b>How to use Tg AutoToken</b>\n\n"
+                  + "1️⃣ Tap <b>🔥 Add Firebase</b> and send your Firebase URL\n"
+                  + "2️⃣ Tap <b>📲 Set Device ID</b> and send your Device ID\n"
+                  + "3️⃣ Select SIM slot with the <b>📶 SIM</b> button\n"
+                  + "4️⃣ Tap <b>▶️ Start Session</b>\n"
+                  + "5️⃣ Forward SMS/token messages into this chat\n\n"
+                  + "<b>Supported formats:</b>\n"
+                  + "• 📱 BYPASS SMS\n"
+                  + "• 📩 Intercepted SMS\n"
+                  + "• 🔑 SkillX Token\n"
+                  + "• 📶 Airtel Token\n"
+                  + "• Standard OTP SMS",
+                    TelegramBot.mainKeyboard(config.getSim(), sessionActive.get()));
         }
     }
 
