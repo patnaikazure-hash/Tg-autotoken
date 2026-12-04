@@ -119,6 +119,11 @@ public class BotService extends Service {
             return;
         }
 
+        // Recreate executor if it was shut down
+        if (executor == null || executor.isShutdown()) {
+            executor = Executors.newSingleThreadExecutor();
+        }
+
         bot = new TelegramBot(config.getBotToken());
         running.set(true);
         config.setSessionRunning(true);
@@ -147,9 +152,10 @@ public class BotService extends Service {
         running.set(false);
         config.setSessionRunning(false);
 
-        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        // Keep wakelock held so Android does NOT kill the idle service.
+        // Only killService() releases it on full teardown.
 
-        log("⏹ Session stopped — service still running, tap ▶️ to restart");
+        log("⏹ Session stopped — service still alive, tap ▶️ to restart");
         updateNotification("⚫ Idle — tap ▶️ in Telegram to restart");
         broadcastState();
 
@@ -163,13 +169,14 @@ public class BotService extends Service {
                     keyboard);
         }
 
-        // Keep the service alive — only the poll loop stops.
-        // Service shuts down only when the user kills the app or ACTION_STOP is sent.
+        // Service stays alive — only the poll loop stopped.
     }
 
-    /** Hard-kills the service (called only from notification Stop button or onDestroy). */
+    /** Hard-kills the service (notification Stop button, app swipe, onDestroy). */
     private void killService() {
-        stopSession();
+        running.set(false);
+        config.setSessionRunning(false);
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         stopForeground(true);
         stopSelf();
     }
