@@ -279,19 +279,26 @@ public class BotService extends Service {
                 if (!lastInboxKey.isEmpty() && key.compareTo(lastInboxKey) <= 0) continue;
 
                 JSONObject entry = inbox.getJSONObject(key);
-                String from    = entry.optString("from",    entry.optString("sender",  "?"));
-                String body    = entry.optString("body",    entry.optString("message", entry.optString("text", "?")));
-                String simSlot = entry.optString("sim",     entry.optString("simSlot", "?"));
-                String ts      = entry.optString("timestamp", entry.optString("time",  ""));
+                // SAM Panel field names: from, to, message/body/text, sim/via/simSlot, speed, total
+                String from    = entry.optString("from",    entry.optString("sender",    "?"));
+                String to      = entry.optString("to",      entry.optString("recipient", ""));
+                String body    = entry.optString("message", entry.optString("body",      entry.optString("text", "?")));
+                String via     = entry.optString("sim",     entry.optString("via",       entry.optString("simSlot", "")));
+                String speed   = entry.optString("speed",   "");
+                String total   = entry.optString("total",   "");
+
+                // Format via to match SAM Panel style "SIM 1" / "SIM 2" if it's just a digit
+                if (!via.isEmpty() && via.matches("\\d+")) via = "SIM " + via;
 
                 String notice =
-                        "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
-                      + "   📩  <b>NEW SMS RECEIVED</b>\n"
+                        "✅ <b>SMS RECEIVED</b>\n"
                       + "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
-                      + "📱  From  : <code>" + from  + "</code>\n"
-                      + "💬  Body  : <code>" + body  + "</code>\n"
-                      + (simSlot.equals("?") ? "" : "📶  SIM   : " + simSlot + "\n")
-                      + (ts.isEmpty()        ? "" : "🕐  Time  : " + ts + "\n");
+                      + "📩  From    : <code>" + from + "</code>\n"
+                      + (to.isEmpty()    ? "" : "📨  To      : <code>" + to    + "</code>\n")
+                      + "💬  Message : <code>" + body + "</code>\n"
+                      + (via.isEmpty()   ? "" : "📡  Via     : " + via + "\n")
+                      + (speed.isEmpty() ? "" : "⚡  Speed   : " + speed + "\n")
+                      + (total.isEmpty() ? "" : "📊  Total   : " + total + "\n");
 
                 bot.sendMessage(ownerDm, notice);
                 log("📩 Inbox SMS from " + from + " forwarded to DM");
