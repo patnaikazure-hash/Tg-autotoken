@@ -115,16 +115,33 @@ public class BotService extends Service {
 
     // ── Session control ───────────────────────────────────────────────────────
 
-    private void startSession() {
+    /** replyTo: the chat ID to send the "session started" menu back to. */
+    private void startSession(String replyTo) {
         if (!config.isValid()) {
             log("❌ Config incomplete — set Firebase URL and Device ID via the bot");
+            if (bot != null && !replyTo.isEmpty()) {
+                bot.sendMessage(replyTo,
+                        "⚠️ <b>Config incomplete.</b>\nSet Firebase URL and Device ID first.");
+            }
             stopSelf();
             return;
         }
 
-        // Guard: if already active, do nothing (prevents double-tap starting twice)
+        // Guard: if already active, just re-send the menu to whoever asked
         if (sessionActive.get()) {
-            log("⚠️ startSession() called but session already active — ignored");
+            log("⚠️ startSession() called but session already active — sending menu only");
+            final String dest = replyTo.isEmpty() ? config.getOwnerChatId() : replyTo;
+            final long snap = processedCount;
+            if (bot != null && !dest.isEmpty()) {
+                executor.submit(() -> {
+                    bot.sendMessage(dest,
+                            TelegramBot.buildMenuText(
+                                    config.getFirebaseUrl(), config.getDeviceId(),
+                                    config.getChannelId(),
+                                    config.getSim(), true, snap),
+                            TelegramBot.mainKeyboard(config.getSim(), true));
+                });
+            }
             return;
         }
 
@@ -138,6 +155,12 @@ public class BotService extends Service {
         log("▶️ Session started | Device: " + config.getDeviceId() + " | SIM: " + config.getSim());
         broadcastState();
 
+        // Determine where to send the confirmation menu:
+        // prefer the chat that tapped ▶️, fall back to ownerChatId, then channel
+        final String dest = !replyTo.isEmpty() ? replyTo
+                : !config.getOwnerChatId().isEmpty() ? config.getOwnerChatId()
+                : config.getChannelId();
+
         if (!running.get()) {
             // First start — launch the poll loop
             if (executor == null || executor.isShutdown()) {
@@ -148,15 +171,14 @@ public class BotService extends Service {
 
             final long snap = processedCount;
             executor.submit(() -> {
-                String chatId  = config.getOwnerChatId().isEmpty()
-                        ? config.getChannelId() : config.getOwnerChatId();
-                String keyboard = TelegramBot.mainKeyboard(config.getSim(), true);
-                bot.sendMessage(chatId,
-                        TelegramBot.buildMenuText(
-                                config.getFirebaseUrl(), config.getDeviceId(),
-                                config.getChannelId(),
-                                config.getSim(), true, snap),
-                        keyboard);
+                if (!dest.isEmpty()) {
+                    bot.sendMessage(dest,
+                            TelegramBot.buildMenuText(
+                                    config.getFirebaseUrl(), config.getDeviceId(),
+                                    config.getChannelId(),
+                                    config.getSim(), true, snap),
+                            TelegramBot.mainKeyboard(config.getSim(), true));
+                }
             });
 
             executor.submit(this::pollLoop);
@@ -164,17 +186,21 @@ public class BotService extends Service {
             // Poll loop already running (resumed after Stop Session) — just send updated menu
             final long snap = processedCount;
             executor.submit(() -> {
-                String chatId  = config.getOwnerChatId().isEmpty()
-                        ? config.getChannelId() : config.getOwnerChatId();
-                String keyboard = TelegramBot.mainKeyboard(config.getSim(), true);
-                bot.sendMessage(chatId,
-                        TelegramBot.buildMenuText(
-                                config.getFirebaseUrl(), config.getDeviceId(),
-                                config.getChannelId(),
-                                config.getSim(), true, snap),
-                        keyboard);
+                if (!dest.isEmpty()) {
+                    bot.sendMessage(dest,
+                            TelegramBot.buildMenuText(
+                                    config.getFirebaseUrl(), config.getDeviceId(),
+                                    config.getChannelId(),
+                                    config.getSim(), true, snap),
+                            TelegramBot.mainKeyboard(config.getSim(), true));
+                }
             });
         }
+    }
+
+    /** Convenience overload — no specific reply target (uses ownerChatId / channel). */
+    private void startSession() {
+        startSession("");
     }
 
     private void stopSession() {
@@ -188,10 +214,12 @@ public class BotService extends Service {
         broadcastState();
 
         if (bot != null) {
-            String chatId  = config.getChannelId();
+            // Send stop menu to owner DM (not channel) so the ▶️ button is tappable
+            String ownerDm = config.getOwnerChatId();
+            if (ownerDm.isEmpty()) ownerDm = config.getChannelId();
             String keyboard = TelegramBot.mainKeyboard(config.getSim(), false);
-            if (!chatId.isEmpty()) {
-                bot.sendMessage(chatId,
+            if (!ownerDm.isEmpty()) {
+                bot.sendMessage(ownerDm,
                         "🛑 <b>Session Stopped</b>\n\n"
                       + "📊 Total processed: " + processedCount + "\n"
                       + "🕐 " + timeFmt.format(new Date()) + "\n\n"
@@ -297,7 +325,14 @@ public class BotService extends Service {
             String ownerDm = config.getOwnerChatId().isEmpty()
                     ? chatId : config.getOwnerChatId();
             if (parsed == null) {
-                log("⚠️ [channel] not recognised as token/SMS — skipped");
+                // Not a known format — notify owner so they can see what arrived
+                log("⚠️ [channel] not recognised format, raw: " + text.substring(0, Math.min(text.length(), 80)));
+                if (!ownerDm.isEmpty()) {
+                    bot.sendMessage(ownerDm,
+                            "📥 <b>Channel post (unrecognised format):</b>\n"
+                          + "<code>" + text.substring(0, Math.min(text.length(), 200)) + "</code>\n\n"
+                          + "⚠️ Could not parse phone/message. Check format.");
+                }
                 return;
             }
             if (!sessionActive.get()) {
@@ -466,11 +501,7 @@ public class BotService extends Service {
                 break;
 
             case "▶️ Start Session":
-                if (sessionActive.get()) {
-                    sendMainMenu(chatId, "🟢 Session is already running.");
-                } else {
-                    startSession();
-                }
+                startSession(chatId);  // always pass chatId — guard handles already-running
                 break;
 
             case "⏹ Stop Session":

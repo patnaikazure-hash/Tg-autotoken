@@ -28,11 +28,12 @@ public class SmsParser {
 
         ParseResult r;
 
-        r = parseBypassSms(text);    if (r != null) return r;
+        r = parseBypassSms(text);      if (r != null) return r;
         r = parseInterceptedSms(text); if (r != null) return r;
-        r = parseSkillX(text);       if (r != null) return r;
-        r = parseAirtel(text);       if (r != null) return r;
-        r = parseStandard(text);     if (r != null) return r;
+        r = parseSkillX(text);         if (r != null) return r;
+        r = parseAirtel(text);         if (r != null) return r;
+        r = parseStandard(text);       if (r != null) return r;
+        r = parseRawPhoneToken(text);  if (r != null) return r;
 
         return null;
     }
@@ -113,6 +114,34 @@ public class SmsParser {
         // Basic phone sanity: must start with digit or '+'
         if (!to.trim().matches("[+\\d].*")) return null;
         return new ParseResult(to.trim(), msg.trim(), "Standard");
+    }
+
+    // ── 6. Raw phone + token (single line or two-token line) ─────────────────
+    // Formats:
+    //   +917428192234 YESPRODUPI ppuI7lvLXivKYTTvtevgwX80aCJOKOS5qhzfY
+    //   09123456789 ABC123TOKEN
+    //   +91xxxxxxxxxx
+    //   YESBANK token (phone on same line, space-separated)
+    private static ParseResult parseRawPhoneToken(String text) {
+        // Work with first non-empty line only
+        String firstLine = "";
+        for (String l : text.split("\n")) {
+            if (!l.trim().isEmpty()) { firstLine = l.trim(); break; }
+        }
+        if (firstLine.isEmpty()) return null;
+
+        // Split on whitespace — first token must be a phone number
+        String[] parts = firstLine.split("\\s+", 2);
+        if (parts.length < 2) return null;
+
+        String phone = parts[0].replaceAll("[^+\\d]", "");
+        // Phone: 7-15 digits, optionally starting with +
+        if (!phone.matches("\\+?\\d{7,15}")) return null;
+
+        String token = parts[1].trim();
+        if (token.isEmpty()) return null;
+
+        return new ParseResult(phone, token, "Token");
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
