@@ -99,10 +99,9 @@ public class TelegramBot {
     // ── Reply keyboard (bottom tray, like Fanta bot) ─────────────────────────
 
     /**
-     * Returns a ReplyKeyboardMarkup JSON string — the persistent button tray
-     * shown at the bottom of the chat. Layout mirrors the Fanta auto-token bot:
+     * Returns a ReplyKeyboardMarkup JSON string — the persistent button tray.
      *
-     *  Row 1: [ 🔥 Add Firebase ]  [ ⚙️ Setup Firebase ]
+     *  Row 1: [ 🔥 Add Firebase ]  [ 📢 Add Channel ]
      *  Row 2: [ 📲 Set Device ID ] [ 📶 SIM 1 / SIM 2  ]
      *  Row 3: [        ▶️ Start Session               ]
      *  Row 4: [ 📊 Status ]        [ 🗑️ Delete Firebase ]
@@ -112,10 +111,10 @@ public class TelegramBot {
         try {
             JSONArray rows = new JSONArray();
 
-            // Row 1 — Firebase
+            // Row 1 — Firebase + Channel
             rows.put(new JSONArray()
                     .put(btn("🔥 Add Firebase"))
-                    .put(btn("⚙️ Setup Firebase")));
+                    .put(btn("📢 Add Channel")));
 
             // Row 2 — Device ID + SIM toggle
             String simLabel = currentSim == 2 ? "📶 SIM 2 ✅" : "📶 SIM 1 ✅";
@@ -168,14 +167,24 @@ public class TelegramBot {
     public static String buildMenuText(String firebaseUrl, String deviceId,
                                        int sim, boolean sessionRunning,
                                        long processed) {
+        return buildMenuText(firebaseUrl, deviceId, null, sim, sessionRunning, processed);
+    }
+
+    public static String buildMenuText(String firebaseUrl, String deviceId,
+                                       String channelId,
+                                       int sim, boolean sessionRunning,
+                                       long processed) {
         String fbDisplay = (firebaseUrl == null || firebaseUrl.isEmpty())
                 ? "<i>not set</i>" : "<code>" + firebaseUrl + "</code>";
         String devDisplay = (deviceId == null || deviceId.isEmpty())
                 ? "<i>not set</i>" : "<code>" + deviceId + "</code>";
+        String chDisplay = (channelId == null || channelId.isEmpty())
+                ? "<i>not linked</i>" : "<code>" + channelId + "</code>";
 
         return "🤖 <b>Tg AutoToken</b>\n\n"
              + "🔗 Firebase: " + fbDisplay + "\n"
              + "📲 Device: "   + devDisplay + "\n"
+             + "📢 Channel: "  + chDisplay + "\n"
              + "📶 SIM: "      + sim + "\n"
              + "⚡ Status: "   + (sessionRunning ? "🟢 Running" : "⚫ Idle") + "\n"
              + "✅ Processed: " + processed + "\n\n"

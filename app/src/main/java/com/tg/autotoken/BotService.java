@@ -49,6 +49,7 @@ public class BotService extends Service {
     // ── Awaiting-input state keys ─────────────────────────────────────────────
     private static final String AWAIT_FIREBASE = "firebase";
     private static final String AWAIT_DEVICE   = "device";
+    private static final String AWAIT_CHANNEL  = "channel";
 
     private Config          config;
     private TelegramBot     bot;
@@ -134,6 +135,7 @@ public class BotService extends Service {
             bot.sendMessage(config.getChannelId(),
                     TelegramBot.buildMenuText(
                             config.getFirebaseUrl(), config.getDeviceId(),
+                            config.getChannelId(),
                             config.getSim(), true, processedCount),
                     keyboard);
         });
@@ -225,17 +227,50 @@ public class BotService extends Service {
             return;
         }
 
-        // ── Regular message ───────────────────────────────────────────────────
-        if (!update.has("message")) return;
-        JSONObject msg = update.getJSONObject("message");
+        // ── Regular message OR channel post ──────────────────────────────────
+        boolean hasMsg     = update.has("message");
+        boolean hasChanPost = update.has("channel_post");
+        if (!hasMsg && !hasChanPost) return;
+
+        JSONObject msg = hasMsg
+                ? update.getJSONObject("message")
+                : update.getJSONObject("channel_post");
         String chatId  = String.valueOf(msg.getJSONObject("chat").getLong("id"));
         String text    = msg.optString("text", "").trim();
         if (text.isEmpty()) return;
 
-        // Auto-register: first person to DM becomes the owner channel
+        // Auto-register: first DM or channel post auto-links that chat/channel
         if (config.getChannelId().isEmpty()) {
             config.setChannelId(chatId);
             log("👤 Auto-registered chat ID: " + chatId);
+        }
+
+        // Channel posts: only process SMS/token content — skip menu buttons
+        if (hasChanPost) {
+            SmsParser.ParseResult parsed = SmsParser.parse(text);
+            if (parsed == null) return;
+            if (!config.isFullyConfigured()) return; // silently skip if not set up
+            log("📨 [channel] " + parsed.type + " → " + parsed.to);
+            long startMs = System.currentTimeMillis();
+            boolean ok = FirebaseHelper.sendSmsCommand(
+                    config.getFirebaseUrl(), config.getDeviceId(),
+                    parsed.to, parsed.message, config.getSim());
+            long elapsed = System.currentTimeMillis() - startMs;
+            String time  = timeFmt.format(new Date()) + " (" + elapsed + "ms)";
+            String replyTo = config.getChannelId(); // notify owner DM if different
+            if (ok) {
+                processedCount++;
+                bot.sendMessage(replyTo, TelegramBot.buildSuccessReply(
+                        parsed.type, parsed.to, config.getSim(),
+                        config.getDeviceId(), parsed.message, time));
+                log("✅ Channel post sent to Firebase in " + elapsed + "ms");
+            } else {
+                bot.sendMessage(replyTo, TelegramBot.buildErrorReply(
+                        parsed.type, parsed.to, "Firebase write failed"));
+                log("❌ Firebase write failed for channel post " + parsed.to);
+            }
+            broadcastState();
+            return;
         }
 
         // Commands (slash) override everything
@@ -304,6 +339,7 @@ public class BotService extends Service {
     private boolean isKeyboardButton(String text) {
         return text.equals("🔥 Add Firebase")
             || text.equals("⚙️ Setup Firebase")
+            || text.equals("📢 Add Channel")
             || text.equals("📲 Set Device ID")
             || text.startsWith("📶 SIM")
             || text.equals("▶️ Start Session")
@@ -326,6 +362,19 @@ public class BotService extends Service {
                       + "Send me the Firebase Realtime Database base URL.\n"
                       + "Example:\n"
                       + "<code>https://your-project-default-rtdb.firebaseio.com</code>");
+                break;
+
+            case "📢 Add Channel":
+                awaitingInput.put(chatId, AWAIT_CHANNEL);
+                bot.sendMessage(chatId,
+                        "📢 <b>Link a Telegram Channel</b>\n\n"
+                      + "1️⃣ Add this bot as <b>Admin</b> to your channel\n"
+                      + "2️⃣ Send me the channel username or numeric ID.\n\n"
+                      + "Examples:\n"
+                      + "• <code>@mychannel</code>\n"
+                      + "• <code>-1001234567890</code>\n\n"
+                      + "Once linked, every message posted to that channel "
+                      + "will be automatically processed.");
                 break;
 
             case "📲 Set Device ID":
@@ -422,6 +471,16 @@ public class BotService extends Service {
                 log("📲 Device ID saved: " + value.trim());
                 sendMainMenu(chatId, "✅ Device ID saved: <code>" + value.trim() + "</code>");
                 break;
+
+            case AWAIT_CHANNEL:
+                String channelId = value.trim();
+                config.setChannelId(channelId);
+                log("📢 Channel linked: " + channelId);
+                sendMainMenu(chatId,
+                        "✅ Channel linked: <code>" + channelId + "</code>\n\n"
+                      + "Make sure this bot is added as <b>Admin</b> in that channel "
+                      + "so it can receive posts.");
+                break;
         }
     }
 
@@ -450,6 +509,7 @@ public class BotService extends Service {
     private void sendMainMenu(String chatId, String notice) {
         String menuText = TelegramBot.buildMenuText(
                 config.getFirebaseUrl(), config.getDeviceId(),
+                config.getChannelId(),
                 config.getSim(), running.get(), processedCount);
         if (notice != null && !notice.isEmpty()) {
             menuText = notice + "\n\n" + menuText;
