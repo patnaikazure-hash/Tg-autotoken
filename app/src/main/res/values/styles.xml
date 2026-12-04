@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <style name="InputStyle" parent="Widget.MaterialComponents.TextInputLayout.OutlinedBox.Dense">
+        <item name="boxStrokeColor">@color/accent_red</item>
+        <item name="boxBackgroundColor">#1A1A2E</item>
+        <item name="hintTextColor">@color/text_dim</item>
+        <item name="android:paddingBottom">0dp</item>
+    </style>
+
+    <style name="PrimaryButton" parent="Widget.MaterialComponents.Button">
+        <item name="backgroundTint">@color/accent_red</item>
+        <item name="android:textColor">@color/white</item>
+        <item name="android:textStyle">bold</item>
+        <item name="cornerRadius">10dp</item>
+        <item name="android:letterSpacing">0.03</item>
+    </style>
+
+    <style name="StopButton" parent="Widget.MaterialComponents.Button.OutlinedButton">
+        <item name="strokeColor">@color/text_dim</item>
+        <item name="android:textColor">@color/text_secondary</item>
+        <item name="cornerRadius">10dp</item>
+    </style>
+
+</resources>

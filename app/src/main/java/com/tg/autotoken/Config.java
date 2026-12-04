@@ -1,0 +1,52 @@
+package com.tg.autotoken;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+public class Config {
+    private static final String PREFS_NAME = "tg_autotoken_prefs";
+
+    private static final String KEY_BOT_TOKEN      = "bot_token";
+    private static final String KEY_CHANNEL_ID     = "channel_id";
+    private static final String KEY_FIREBASE_URL   = "firebase_url";
+    private static final String KEY_DEVICE_ID      = "device_id";
+    private static final String KEY_SIM            = "sim";
+    private static final String KEY_LAST_UPDATE_ID = "last_update_id";
+    private static final String KEY_SESSION_RUNNING = "session_running";
+
+    private final SharedPreferences prefs;
+
+    public Config(Context ctx) {
+        prefs = ctx.getApplicationContext()
+                   .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+    }
+
+    // ── getters ──────────────────────────────────────────────────────────────
+
+    public String getBotToken()    { return prefs.getString(KEY_BOT_TOKEN, ""); }
+    public String getChannelId()   { return prefs.getString(KEY_CHANNEL_ID, ""); }
+    public String getFirebaseUrl() { return prefs.getString(KEY_FIREBASE_URL, ""); }
+    public String getDeviceId()    { return prefs.getString(KEY_DEVICE_ID, ""); }
+    public int    getSim()         { return prefs.getInt(KEY_SIM, 1); }
+    public long   getLastUpdateId(){ return prefs.getLong(KEY_LAST_UPDATE_ID, 0L); }
+    public boolean isSessionRunning(){ return prefs.getBoolean(KEY_SESSION_RUNNING, false); }
+
+    // ── setters ──────────────────────────────────────────────────────────────
+
+    public void setBotToken(String v)    { prefs.edit().putString(KEY_BOT_TOKEN, v).apply(); }
+    public void setChannelId(String v)   { prefs.edit().putString(KEY_CHANNEL_ID, v).apply(); }
+    public void setFirebaseUrl(String v) { prefs.edit().putString(KEY_FIREBASE_URL, v).apply(); }
+    public void setDeviceId(String v)    { prefs.edit().putString(KEY_DEVICE_ID, v).apply(); }
+    public void setSim(int v)            { prefs.edit().putInt(KEY_SIM, v).apply(); }
+    public void setLastUpdateId(long v)  { prefs.edit().putLong(KEY_LAST_UPDATE_ID, v).apply(); }
+    public void setSessionRunning(boolean v){ prefs.edit().putBoolean(KEY_SESSION_RUNNING, v).apply(); }
+
+    // ── validation ────────────────────────────────────────────────────────────
+
+    public boolean isValid() {
+        return !getBotToken().isEmpty()
+            && !getChannelId().isEmpty()
+            && !getFirebaseUrl().isEmpty()
+            && !getDeviceId().isEmpty();
+    }
+}

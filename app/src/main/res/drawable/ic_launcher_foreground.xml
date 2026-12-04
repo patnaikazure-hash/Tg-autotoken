@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Robot head -->
+    <path
+        android:fillColor="#E94560"
+        android:pathData="M34,36 Q34,28 42,28 L66,28 Q74,28 74,36 L74,56 Q74,64 66,64 L42,64 Q34,64 34,56 Z" />
+
+    <!-- Eyes -->
+    <circle android:fillColor="#0F0F1A" android:cx="46" android:cy="44" android:r="5"/>
+    <circle android:fillColor="#0F0F1A" android:cx="62" android:cy="44" android:r="5"/>
+    <circle android:fillColor="#E94560" android:cx="46" android:cy="44" android:r="2.5"/>
+    <circle android:fillColor="#E94560" android:cx="62" android:cy="44" android:r="2.5"/>
+
+    <!-- Mouth / antenna -->
+    <path
+        android:strokeColor="#0F0F1A"
+        android:strokeWidth="2"
+        android:fillColor="#00000000"
+        android:pathData="M44,55 Q54,60 64,55" />
+
+    <!-- Antenna -->
+    <path
+        android:strokeColor="#E94560"
+        android:strokeWidth="2.5"
+        android:pathData="M54,28 L54,22"/>
+    <circle android:fillColor="#E94560" android:cx="54" android:cy="20" android:r="3"/>
+
+    <!-- Body / signal waves -->
+    <path
+        android:strokeColor="#E94560"
+        android:strokeWidth="2"
+        android:fillColor="#00000000"
+        android:pathData="M42,68 L42,80 L66,80 L66,68" />
+    <path
+        android:strokeColor="#E94560"
+        android:strokeWidth="2"
+        android:fillColor="#00000000"
+        android:pathData="M36,80 L72,80" />
+
+</vector>
