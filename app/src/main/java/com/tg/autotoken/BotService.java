@@ -300,14 +300,36 @@ public class BotService extends Service {
                 return pkA.compareTo(pkB);
             });
 
-            // lastInboxRawTs == -1 means "first poll after session start — drain silently"
+            // lastInboxRawTs == -1 means "first poll after session start — set watermark,
+            // do NOT forward existing entries, do NOT delete them either.
+            // SAM Panel auto-deletes delivered entries; we just skip anything that was
+            // already sitting there when the session started."
             boolean drainOnly = (lastInboxRawTs == -1);
 
-            long maxTs = drainOnly ? 0 : lastInboxRawTs;
-            String maxPushKey = lastInboxPushKey;
+            // On drain: find the highest watermark among all existing entries so we
+            // can skip them on the very next poll. We do NOT delete — we just remember.
+            if (drainOnly) {
+                long maxTs = 0;
+                String maxPushKey = "";
+                for (java.util.Map.Entry<String, JSONObject> entry : sorted) {
+                    String compositeKey = entry.getKey();
+                    long rawTs = entry.getValue().optLong("rawTs", 0);
+                    String pushKey = compositeKey.contains(":")
+                            ? compositeKey.split(":", 2)[1] : compositeKey;
+                    if (rawTs > maxTs) maxTs = rawTs;
+                    if (pushKey.compareTo(maxPushKey) > 0) maxPushKey = pushKey;
+                    log("🗑 Drain watermark SMS (rawTs=" + rawTs + ") — skipping");
+                }
+                lastInboxRawTs   = maxTs;   // 0 if none had rawTs, >0 otherwise
+                lastInboxPushKey = maxPushKey;
+                return;
+            }
 
             String ownerDm = config.getOwnerChatId();
             if (ownerDm.isEmpty()) ownerDm = config.getChannelId();
+
+            long maxTs = lastInboxRawTs;
+            String maxPushKey = lastInboxPushKey;
 
             for (java.util.Map.Entry<String, JSONObject> entry : sorted) {
                 String compositeKey = entry.getKey();
@@ -316,35 +338,31 @@ public class BotService extends Service {
                 String pushKey = compositeKey.contains(":")
                         ? compositeKey.split(":", 2)[1] : compositeKey;
 
-                if (!drainOnly) {
-                    // Skip entries already seen: compare by rawTs, push key as fallback
-                    if (rawTs > 0 && lastInboxRawTs > 0 && rawTs <= lastInboxRawTs) {
-                        // Also skip if same timestamp but older/equal push key
-                        if (rawTs < lastInboxRawTs) continue;
-                        if (!lastInboxPushKey.isEmpty() && pushKey.compareTo(lastInboxPushKey) <= 0) continue;
-                    } else if (rawTs == 0 && !lastInboxPushKey.isEmpty()
-                            && pushKey.compareTo(lastInboxPushKey) <= 0) {
-                        continue; // no rawTs — use push key ordering
-                    }
+                // Skip entries already seen: compare by rawTs, push key as fallback
+                if (rawTs > 0 && lastInboxRawTs > 0) {
+                    if (rawTs < lastInboxRawTs) continue;
+                    if (rawTs == lastInboxRawTs && !lastInboxPushKey.isEmpty()
+                            && pushKey.compareTo(lastInboxPushKey) <= 0) continue;
+                } else if (rawTs == 0 && !lastInboxPushKey.isEmpty()
+                        && pushKey.compareTo(lastInboxPushKey) <= 0) {
+                    continue; // no rawTs — use push key ordering
+                }
 
-                    // Forward to owner DM
-                    if (!ownerDm.isEmpty()) {
-                        String from = sms.optString("sender", sms.optString("from", "?"));
-                        String body = sms.optString("text",   sms.optString("message", sms.optString("body", "?")));
-                        String time = sms.optString("time",   "");
+                // Forward to owner DM
+                if (!ownerDm.isEmpty()) {
+                    String from = sms.optString("sender", sms.optString("from", "?"));
+                    String body = sms.optString("text",   sms.optString("message", sms.optString("body", "?")));
+                    String time = sms.optString("time",   "");
 
-                        String notice =
-                                "✅ <b>SMS RECEIVED</b>\n"
-                              + "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
-                              + "📩  From    : <code>" + from + "</code>\n"
-                              + "💬  Message : <code>" + body + "</code>\n"
-                              + (time.isEmpty() ? "" : "🕐  Time    : " + time + "\n");
+                    String notice =
+                            "✅ <b>SMS RECEIVED</b>\n"
+                          + "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
+                          + "📩  From    : <code>" + from + "</code>\n"
+                          + "💬  Message : <code>" + body + "</code>\n"
+                          + (time.isEmpty() ? "" : "🕐  Time    : " + time + "\n");
 
-                        bot.sendMessage(ownerDm, notice);
-                        log("📩 Inbox SMS from " + from + " forwarded (rawTs=" + rawTs + ")");
-                    }
-                } else {
-                    log("🗑 Drain existing SMS (rawTs=" + rawTs + ") — not forwarded");
+                    bot.sendMessage(ownerDm, notice);
+                    log("📩 Inbox SMS from " + from + " forwarded (rawTs=" + rawTs + ")");
                 }
 
                 // Track watermark
@@ -355,8 +373,7 @@ public class BotService extends Service {
                 FirebaseHelper.deleteInboxEntry(config.getFirebaseUrl(), compositeKey);
             }
 
-            // After drain, switch to normal mode
-            lastInboxRawTs = drainOnly ? maxTs : Math.max(maxTs, lastInboxRawTs);
+            lastInboxRawTs   = Math.max(maxTs, lastInboxRawTs);
             lastInboxPushKey = maxPushKey;
 
         } catch (Exception e) {
