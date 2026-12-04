@@ -285,31 +285,36 @@ public class BotService extends Service {
                     FirebaseHelper.readAllInboxEntries(config.getFirebaseUrl());
 
             // --- DRAIN (first poll after session start) ---
-            // Snapshot all keys that already exist so we can skip them.
-            // We do NOT forward or delete them — just remember their keys.
             if (inboxNeedsDrain) {
                 seenInboxKeys  = new java.util.HashSet<>(allEntries.keySet());
                 inboxNeedsDrain = false;
-                log("📋 Inbox drain: " + seenInboxKeys.size() + " existing entries marked as seen");
-                return; // nothing to forward on this poll
+                log("📋 Inbox drain: " + seenInboxKeys.size() + " old entries marked as seen (will not forward)");
+                return;
             }
-
-            if (allEntries.isEmpty()) return;
 
             // --- NORMAL POLL ---
             if (seenInboxKeys == null) seenInboxKeys = new java.util.HashSet<>();
 
+            log("🔍 Inbox poll: " + allEntries.size() + " entries found in Firebase");
+
+            if (allEntries.isEmpty()) return;
+
             String ownerDm = config.getOwnerChatId();
             if (ownerDm.isEmpty()) ownerDm = config.getChannelId();
+            log("🔍 Sending to DM: [" + ownerDm + "] (ownerChatId=[" + config.getOwnerChatId() + "] channelId=[" + config.getChannelId() + "])");
 
             for (java.util.Map.Entry<String, JSONObject> entry : allEntries.entrySet()) {
                 String compositeKey = entry.getKey();
 
-                // Skip if this entry existed before the session started
-                if (seenInboxKeys.contains(compositeKey)) continue;
+                if (seenInboxKeys.contains(compositeKey)) {
+                    log("🔍 Skip (old key): " + compositeKey);
+                    continue;
+                }
 
                 // New entry — forward it
                 JSONObject sms = entry.getValue();
+                log("🔍 New SMS entry key=" + compositeKey + " json=" + sms.toString());
+
                 if (!ownerDm.isEmpty()) {
                     String from = sms.optString("sender", sms.optString("from", "?"));
                     String body = sms.optString("text",   sms.optString("message", sms.optString("body", "?")));
@@ -323,16 +328,17 @@ public class BotService extends Service {
                           + (time.isEmpty() ? "" : "🕐  Time    : " + time + "\n");
 
                     bot.sendMessage(ownerDm, notice);
-                    log("📩 Inbox SMS from " + from + " forwarded");
+                    log("📩 Forwarded SMS from " + from + " to " + ownerDm);
+                } else {
+                    log("⚠️ Cannot forward — ownerDm is empty! Set up bot owner first.");
                 }
 
-                // Mark as seen and delete from Firebase
                 seenInboxKeys.add(compositeKey);
                 FirebaseHelper.deleteInboxEntry(config.getFirebaseUrl(), compositeKey);
             }
 
         } catch (Exception e) {
-            // Silently ignore read errors — profex_incoming may not exist yet
+            log("⚠️ checkFirebaseInbox error: " + e.getMessage());
         }
     }
 
