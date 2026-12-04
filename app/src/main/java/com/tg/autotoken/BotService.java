@@ -62,10 +62,10 @@ public class BotService extends Service {
 
     private long processedCount = 0;
     /**
-     * Tracks the last Firebase inbox entry we already forwarded.
-     * Stored as the rawTs (Unix ms) of the newest entry forwarded.
-     * We use rawTs because the bucket key under profex_incoming differs from deviceId,
-     * so we scan all buckets and use timestamp to deduplicate.
+     * Tracks the cutoff for inbox forwarding.
+     * Set to System.currentTimeMillis() when session starts, so only SMS
+     * that arrive AFTER the session started are forwarded.
+     * Updated to the rawTs of the last forwarded entry as SMS come in.
      */
     private long lastInboxRawTs = 0;
     private final SimpleDateFormat timeFmt =
@@ -167,6 +167,9 @@ public class BotService extends Service {
         sessionActive.set(true);
         config.setSessionRunning(true);
         processedCount = 0;
+        // Seed the inbox cutoff to NOW so only SMS arriving after this point are forwarded.
+        // Any SMS already sitting in Firebase before the session started will be ignored.
+        lastInboxRawTs = System.currentTimeMillis();
 
         if (!wakeLock.isHeld()) wakeLock.acquire();
 
