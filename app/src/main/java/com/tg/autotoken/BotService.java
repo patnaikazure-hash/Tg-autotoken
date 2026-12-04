@@ -97,8 +97,10 @@ public class BotService extends Service {
             return START_STICKY;
         }
 
-        // Default / ACTION_START
-        if (!running.get()) {
+        // Default / ACTION_START — start session if not already active
+        // NOTE: running stays true between Stop/Start (poll loop persists),
+        // so we check sessionActive here, NOT running.
+        if (!sessionActive.get()) {
             startSession();
         }
         return START_STICKY;
