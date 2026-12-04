@@ -71,15 +71,18 @@ public class BotService extends Service {
     /** True if first inbox poll hasn't happened yet — need to snapshot existing keys. */
     private boolean inboxNeedsDrain = false;
     /**
-     * Keys (bucketKey:pushKey) that existed at session start, or have already been
-     * forwarded. Any key NOT in this set is new and gets forwarded. Order-independent
-     * (does NOT assume keys sort chronologically). Persisted to inbox_seen.dat.
+     * Sliding-window seen set per bucket: only the last PROFEX_WINDOW push keys
+     * per bucket are tracked. Much lighter than tracking all 2500+ historical keys.
+     * key: bucketKey, value: set of the last N push keys we've already forwarded/seen.
      */
-    private java.util.Set<String> seenInboxKeys = null;
-    /** Last entry count logged, to announce when the inbox grows/shrinks. */
-    private int lastInboxCount = -1;
+    private final java.util.Map<String, java.util.Set<String>> profexWindowSeen =
+            new java.util.LinkedHashMap<>();
+    private static final int PROFEX_WINDOW = 15;
     /** Timestamp of last inbox heartbeat log (throttle to ~15s). */
     private long lastInboxHeartbeat = 0L;
+    // Legacy fields kept to avoid breaking saveSeenKeys/loadSeenKeys calls elsewhere
+    private java.util.Set<String> seenInboxKeys = null;
+    private int lastInboxCount = -1;
     private static final String SEEN_FILE = "inbox_seen.dat";
 
     /** Root-level Firebase path → child count, snapshot at session start. */
@@ -219,14 +222,13 @@ public class BotService extends Service {
         lastRootScanTime = 0L;
         altSeenKeys.clear();
         lastAltCheckTime = 0L;
+        profexWindowSeen.clear();
         // Fresh start → re-snapshot existing SMS as "seen" so only newer forward.
         // Auto-restart → reload the saved seen-set (don't swallow pending SMS).
         inboxNeedsDrain = freshDrain;
-        if (!freshDrain) {
-            loadSeenKeys();
-        } else {
-            seenInboxKeys = null; // will be snapshotted on first poll
-        }
+        // Window-based approach: profexWindowSeen is rebuilt on first poll (drain).
+        // Legacy seenInboxKeys no longer used for polling but kept for compat.
+        seenInboxKeys = null;
 
         if (!wakeLock.isHeld()) wakeLock.acquire();
 
@@ -364,80 +366,105 @@ public class BotService extends Service {
         }
     }
 
+    /**
+     * Inbox poller — uses a sliding window of the last PROFEX_WINDOW entries per
+     * bucket instead of tracking all 2500+ historical keys.
+     *
+     * Drain (session start): fetch last PROFEX_WINDOW keys per bucket → mark seen.
+     * Poll: fetch last PROFEX_WINDOW keys per bucket → any key NOT seen → new SMS.
+     *
+     * This handles both "new entry added" AND "entry rotated in" (SAM Panel may
+     * delete old entries while adding new ones, keeping the total count constant).
+     */
     private void checkFirebaseInbox() {
         try {
-            java.util.Map<String, JSONObject> allEntries =
-                    FirebaseHelper.readAllInboxEntries(config.getFirebaseUrl());
+            String firebaseUrl = config.getFirebaseUrl();
+            if (firebaseUrl.isEmpty()) return;
 
             String ownerDm = config.getOwnerChatId();
             if (ownerDm.isEmpty()) ownerDm = config.getChannelId();
 
-            // --- DRAIN: remember every key that exists right now as "already seen".
-            //     Only keys appearing AFTER this get forwarded. Order-independent. ---
+            java.util.Set<String> buckets = FirebaseHelper.readBucketKeys(firebaseUrl);
+            if (buckets.isEmpty()) {
+                log("⚠️ profex_incoming: no buckets found — check Firebase URL");
+                return;
+            }
+
+            // ── DRAIN ────────────────────────────────────────────────────────
             if (inboxNeedsDrain) {
-                seenInboxKeys = new java.util.HashSet<>(allEntries.keySet());
-                saveSeenKeys();
+                for (String bucket : buckets) {
+                    java.util.LinkedHashMap<String, JSONObject> window =
+                            FirebaseHelper.readBucketLastN(firebaseUrl, bucket, PROFEX_WINDOW);
+                    java.util.Set<String> s = new java.util.HashSet<>(window.keySet());
+                    profexWindowSeen.put(bucket, s);
+                    log("📋 Drain bucket " + bucket + ": " + s.size() + " latest keys marked seen");
+                }
                 inboxNeedsDrain = false;
-                lastInboxCount = allEntries.size();
-                log("📋 Inbox drained: " + allEntries.size() + " old entries marked seen.");
-                // Also snapshot alt paths — so only NEW entries after START get forwarded.
                 drainAltPaths();
                 return;
             }
 
-            if (seenInboxKeys == null) loadSeenKeys();
+            // ── POLL ─────────────────────────────────────────────────────────
+            int forwarded = 0;
+            for (String bucket : buckets) {
+                java.util.LinkedHashMap<String, JSONObject> window =
+                        FirebaseHelper.readBucketLastN(firebaseUrl, bucket, PROFEX_WINDOW);
+                if (window.isEmpty()) continue;
 
-            // Announce count changes so we KNOW when a new entry lands in Firebase.
-            int count = allEntries.size();
-            if (count != lastInboxCount) {
-                log("📈 Inbox count: " + lastInboxCount + " → " + count);
-                lastInboxCount = count;
+                java.util.Set<String> seen = profexWindowSeen.computeIfAbsent(
+                        bucket, k -> new java.util.HashSet<>());
+
+                for (java.util.Map.Entry<String, JSONObject> e : window.entrySet()) {
+                    String pushKey = e.getKey();
+                    if (seen.contains(pushKey)) continue;
+
+                    // New entry!
+                    JSONObject sms = e.getValue();
+                    String composite = bucket + ":" + pushKey;
+                    log("🆕 New entry: " + composite + " = "
+                            + sms.toString().substring(0, Math.min(sms.toString().length(), 250)));
+
+                    String from = sms.optString("sender", sms.optString("from",
+                            sms.optString("phone", sms.optString("number", "?"))));
+                    String body = sms.optString("text", sms.optString("message",
+                            sms.optString("body", sms.optString("content", "?"))));
+                    String time = sms.optString("time", sms.optString("timestamp", ""));
+
+                    if (!ownerDm.isEmpty()) {
+                        String notice =
+                                "✅ <b>SMS RECEIVED</b>\n"
+                              + "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
+                              + "📩  From    : <code>" + from + "</code>\n"
+                              + "💬  Message : <code>" + body + "</code>\n"
+                              + (time.isEmpty() ? "" : "🕐  Time    : " + time + "\n");
+                        bot.sendMessage(ownerDm, notice);
+                        log("📩 Forwarded SMS from " + from);
+                    } else {
+                        log("⚠️ New SMS — no owner DM. Send any message to the bot first.");
+                    }
+
+                    seen.add(pushKey);
+                    forwarded++;
+                }
+                // Keep the seen window bounded
+                if (seen.size() > PROFEX_WINDOW * 3) {
+                    java.util.Iterator<String> it = seen.iterator();
+                    while (seen.size() > PROFEX_WINDOW && it.hasNext()) {
+                        it.next(); it.remove();
+                    }
+                }
             }
 
-            // Heartbeat every ~15s to confirm the poll is alive.
+            // Heartbeat every ~15s
             long now = System.currentTimeMillis();
             if (now - lastInboxHeartbeat > 15000) {
                 lastInboxHeartbeat = now;
-                log("💓 Poll alive | entries=" + count
-                        + " | seen=" + seenInboxKeys.size()
+                int totalSeen = 0;
+                for (java.util.Set<String> s : profexWindowSeen.values()) totalSeen += s.size();
+                log("💓 Poll alive | buckets=" + buckets.size()
+                        + " | window seen=" + totalSeen
                         + " | owner=" + (ownerDm.isEmpty() ? "NOT SET" : ownerDm));
             }
-
-            // Find keys we have NOT seen before — these are the new SMS.
-            java.util.List<String> newKeys = new java.util.ArrayList<>();
-            for (String k : allEntries.keySet()) {
-                if (!seenInboxKeys.contains(k)) newKeys.add(k);
-            }
-            if (newKeys.isEmpty()) return;
-
-            log("🆕 " + newKeys.size() + " new key(s) detected");
-
-            for (String compositeKey : newKeys) {
-                JSONObject sms = allEntries.get(compositeKey);
-                // Log the raw shape once so we can see exactly what SAM Panel wrote.
-                log("🔑 " + compositeKey + " = "
-                        + sms.toString().substring(0, Math.min(sms.toString().length(), 180)));
-
-                String from = sms.optString("sender", sms.optString("from", "?"));
-                String body = sms.optString("text",   sms.optString("message", sms.optString("body", "?")));
-                String time = sms.optString("time",   "");
-
-                if (!ownerDm.isEmpty()) {
-                    String notice =
-                            "✅ <b>SMS RECEIVED</b>\n"
-                          + "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
-                          + "📩  From    : <code>" + from + "</code>\n"
-                          + "💬  Message : <code>" + body + "</code>\n"
-                          + (time.isEmpty() ? "" : "🕐  Time    : " + time + "\n");
-                    bot.sendMessage(ownerDm, notice);
-                    log("📩 Forwarded SMS from " + from);
-                } else {
-                    log("⚠️ New SMS found but NO owner chat — send any message to the bot once.");
-                }
-
-                seenInboxKeys.add(compositeKey);
-            }
-            saveSeenKeys();
 
         } catch (Exception e) {
             log("⚠️ checkFirebaseInbox error: " + e.getMessage());
@@ -588,10 +615,17 @@ public class BotService extends Service {
                 String  path = e.getKey();
                 int     cur  = e.getValue();
                 Integer prev = rootSnapshot.get(path);
-                if (prev == null) {
-                    log("🔥 NEW Firebase path: /" + path + " (" + cur + ")");
-                } else if (cur != prev) {
-                    log("🔥 Change at /" + path + ": " + prev + " → " + cur);
+                boolean isNew = (prev == null);
+                boolean changed = (!isNew && cur != prev);
+                if (isNew || changed) {
+                    log("🔥 " + (isNew ? "NEW path" : "Change at") + " /" + path
+                            + ": " + (isNew ? cur : prev + " → " + cur));
+                    // Read raw content of this path to see what arrived
+                    String raw = FirebaseHelper.readPathRaw(config.getFirebaseUrl(), path);
+                    if (raw != null) {
+                        log("   📄 /" + path + " content: "
+                                + raw.substring(0, Math.min(raw.length(), 350)));
+                    }
                 }
             }
             rootSnapshot = snap;

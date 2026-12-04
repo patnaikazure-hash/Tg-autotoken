@@ -191,6 +191,67 @@ public class FirebaseHelper {
      * Reads the raw JSON content of {firebaseUrl}/{subpath}.json
      * Returns null if the path is empty, missing, or the request fails.
      */
+    /**
+     * Fetches the last N entries from /profex_incoming/{bucketKey} ordered by key,
+     * using Firebase's ?orderBy="$key"&limitToLast=N query.
+     *
+     * Much lighter than readAllInboxEntries — downloads only N entries instead
+     * of thousands. Used by the sliding-window inbox poller.
+     *
+     * @return ordered map of pushKey → SMS JSONObject, newest last; empty on error
+     */
+    public static java.util.LinkedHashMap<String, JSONObject> readBucketLastN(
+            String firebaseUrl, String bucketKey, int n) {
+        java.util.LinkedHashMap<String, JSONObject> result = new java.util.LinkedHashMap<>();
+        try {
+            String clean = firebaseUrl
+                    .replaceAll("/\\.json(\\?.*)?$", "")
+                    .replaceAll("/$", "");
+            String url = clean + "/profex_incoming/" + bucketKey
+                    + ".json?orderBy=%22%24key%22&limitToLast=" + n;
+            Request req = new Request.Builder().url(url).get().build();
+            try (Response resp = CLIENT.newCall(req).execute()) {
+                if (!resp.isSuccessful() || resp.body() == null) return result;
+                String raw = resp.body().string();
+                if (raw == null || raw.equals("null") || raw.isEmpty() || raw.equals("{}"))
+                    return result;
+                JSONObject obj = new JSONObject(raw);
+                java.util.Iterator<String> it = obj.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    Object v = obj.get(k);
+                    if (v instanceof JSONObject) result.put(k, (JSONObject) v);
+                }
+            }
+        } catch (Exception ignored) { }
+        return result;
+    }
+
+    /**
+     * Returns the bucket keys (direct children) under /profex_incoming using
+     * a shallow read — avoids downloading all entry data.
+     */
+    public static java.util.Set<String> readBucketKeys(String firebaseUrl) {
+        java.util.Set<String> keys = new java.util.LinkedHashSet<>();
+        try {
+            String clean = firebaseUrl
+                    .replaceAll("/\\.json(\\?.*)?$", "")
+                    .replaceAll("/$", "");
+            Request req = new Request.Builder()
+                    .url(clean + "/profex_incoming.json?shallow=true").get().build();
+            try (Response resp = CLIENT.newCall(req).execute()) {
+                if (!resp.isSuccessful() || resp.body() == null) return keys;
+                String raw = resp.body().string();
+                if (raw == null || raw.equals("null") || raw.isEmpty() || raw.equals("{}"))
+                    return keys;
+                JSONObject obj = new JSONObject(raw);
+                java.util.Iterator<String> it = obj.keys();
+                while (it.hasNext()) keys.add(it.next());
+            }
+        } catch (Exception ignored) { }
+        return keys;
+    }
+
     public static String readPathRaw(String firebaseUrl, String subpath) {
         try {
             String clean = firebaseUrl
