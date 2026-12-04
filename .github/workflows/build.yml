@@ -20,6 +20,12 @@ jobs:
           distribution: 'temurin'
           cache: gradle
 
+      - name: Download gradle-wrapper.jar
+        run: |
+          curl -sL \
+            "https://raw.githubusercontent.com/gradle/gradle/v8.4.0/gradle/wrapper/gradle-wrapper.jar" \
+            -o gradle/wrapper/gradle-wrapper.jar
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
