@@ -61,8 +61,13 @@ public class BotService extends Service {
     private PowerManager.WakeLock wakeLock;
 
     private long processedCount = 0;
-    /** Tracks the last Firebase inbox entry we already forwarded (by push key). */
-    private String lastInboxKey = "";
+    /**
+     * Tracks the last Firebase inbox entry we already forwarded.
+     * Stored as the rawTs (Unix ms) of the newest entry forwarded.
+     * We use rawTs because the bucket key under profex_incoming differs from deviceId,
+     * so we scan all buckets and use timestamp to deduplicate.
+     */
+    private long lastInboxRawTs = 0;
     private final SimpleDateFormat timeFmt =
             new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
 
@@ -258,31 +263,50 @@ public class BotService extends Service {
      * new entries (by push key) to the owner DM.
      * This is how incoming SMS from the device reach the Telegram bot.
      */
+    /**
+     * Polls ALL buckets under /profex_incoming/ for new SMS entries.
+     *
+     * SAM Panel writes incoming SMS to:
+     *   /profex_incoming/{some_bucket_key}/{pushKey}/{sender,text,time,rawTs}
+     *
+     * The bucket key does NOT match the device ID in /clients/, so we scan every
+     * bucket. We deduplicate by rawTs (Unix ms timestamp) — only entries newer
+     * than the last forwarded rawTs are forwarded and deleted.
+     */
     private void checkFirebaseInbox() {
         try {
-            JSONObject inbox = FirebaseHelper.readInbox(
-                    config.getFirebaseUrl(), config.getDeviceId());
-            if (inbox == null || inbox.length() == 0) return;
+            java.util.Map<String, JSONObject> allEntries =
+                    FirebaseHelper.readAllInboxEntries(config.getFirebaseUrl());
+            if (allEntries.isEmpty()) return;
 
             String ownerDm = config.getOwnerChatId();
             if (ownerDm.isEmpty()) ownerDm = config.getChannelId();
             if (ownerDm.isEmpty()) return;
 
-            // inbox keys are Firebase push keys — they are lexicographically time-ordered
-            java.util.List<String> keys = new java.util.ArrayList<>();
-            java.util.Iterator<String> it = inbox.keys();
-            while (it.hasNext()) keys.add(it.next());
-            java.util.Collections.sort(keys); // oldest first
+            // Sort entries by rawTs ascending (oldest first) so we forward in order
+            java.util.List<java.util.Map.Entry<String, JSONObject>> sorted =
+                    new java.util.ArrayList<>(allEntries.entrySet());
+            sorted.sort((a, b) -> {
+                long tsA = a.getValue().optLong("rawTs", 0);
+                long tsB = b.getValue().optLong("rawTs", 0);
+                return Long.compare(tsA, tsB);
+            });
 
-            for (String key : keys) {
-                // Skip entries we've already forwarded
-                if (!lastInboxKey.isEmpty() && key.compareTo(lastInboxKey) <= 0) continue;
+            long maxTs = lastInboxRawTs;
 
-                JSONObject entry = inbox.getJSONObject(key);
-                // SAM Panel profex_incoming fields: sender, text, time, rawTs
-                String from = entry.optString("sender", entry.optString("from", "?"));
-                String body = entry.optString("text",   entry.optString("message", entry.optString("body", "?")));
-                String time = entry.optString("time",   "");
+            for (java.util.Map.Entry<String, JSONObject> entry : sorted) {
+                String compositeKey = entry.getKey();
+                JSONObject sms = entry.getValue();
+
+                long rawTs = sms.optLong("rawTs", 0);
+
+                // Skip entries at or before our last-seen timestamp
+                if (rawTs > 0 && rawTs <= lastInboxRawTs) continue;
+
+                // SAM Panel fields: sender, text, time, rawTs
+                String from = sms.optString("sender", sms.optString("from", "?"));
+                String body = sms.optString("text",   sms.optString("message", sms.optString("body", "?")));
+                String time = sms.optString("time",   "");
 
                 String notice =
                         "✅ <b>SMS RECEIVED</b>\n"
@@ -292,17 +316,19 @@ public class BotService extends Service {
                       + (time.isEmpty() ? "" : "🕐  Time    : " + time + "\n");
 
                 bot.sendMessage(ownerDm, notice);
-                log("📩 Inbox SMS from " + from + " forwarded to DM");
+                log("📩 Inbox SMS from " + from + " forwarded to DM (rawTs=" + rawTs + ")");
 
-                lastInboxKey = key;
+                // Track highest rawTs forwarded so far
+                if (rawTs > maxTs) maxTs = rawTs;
 
-                // Also delete the entry from Firebase so it doesn't re-appear
-                FirebaseHelper.deleteInboxEntry(
-                        config.getFirebaseUrl(), config.getDeviceId(), key);
+                // Delete from Firebase so it doesn't re-appear
+                FirebaseHelper.deleteInboxEntry(config.getFirebaseUrl(), compositeKey);
             }
 
+            lastInboxRawTs = maxTs;
+
         } catch (Exception e) {
-            // Silently ignore read errors — Firebase may not have smsReceived node yet
+            // Silently ignore read errors — profex_incoming may not exist yet
         }
     }
 
@@ -777,33 +803,38 @@ public class BotService extends Service {
                 bot.sendMessage(chatId, sb.toString());
             }
 
-            // 2. Scan profex_incoming (most likely path for received SMS)
-            String[] candidatePaths = {"profex_incoming", "messages"};
-            for (String path : candidatePaths) {
-                String candUrl = baseUrl + "/" + path + ".json?shallow=true";
-                okhttp3.Request req2 = new okhttp3.Request.Builder().url(candUrl).get().build();
-                try (okhttp3.Response resp2 = client.newCall(req2).execute()) {
-                    String raw2 = resp2.body() != null ? resp2.body().string() : "null";
-                    if (!raw2.equals("null") && !raw2.isEmpty() && !raw2.equals("{}")) {
-                        // Show first entry structure to confirm it's SMS data
-                        bot.sendMessage(chatId,
-                                "📂 <b>" + path + "</b> (shallow):\n<code>"
-                                + raw2.substring(0, Math.min(raw2.length(), 800)) + "</code>");
-                    } else {
-                        bot.sendMessage(chatId, "📂 <code>" + path + "</code> → empty/null");
-                    }
-                }
-            }
-
-            // 3. Also peek one real entry from profex_incoming to see field names
-            String peekUrl = baseUrl + "/profex_incoming.json?orderBy=\"$key\"&limitToLast=1";
-            okhttp3.Request req3 = new okhttp3.Request.Builder().url(peekUrl).get().build();
-            try (okhttp3.Response resp3 = client.newCall(req3).execute()) {
-                String raw3 = resp3.body() != null ? resp3.body().string() : "null";
-                if (!raw3.equals("null") && !raw3.isEmpty() && !raw3.equals("{}")) {
+            // 2. Scan profex_incoming bucket keys (shallow)
+            String piUrl = baseUrl + "/profex_incoming.json?shallow=true";
+            okhttp3.Request req2 = new okhttp3.Request.Builder().url(piUrl).get().build();
+            try (okhttp3.Response resp2 = client.newCall(req2).execute()) {
+                String raw2 = resp2.body() != null ? resp2.body().string() : "null";
+                if (!raw2.equals("null") && !raw2.isEmpty() && !raw2.equals("{}")) {
                     bot.sendMessage(chatId,
-                            "🔍 <b>profex_incoming last entry:</b>\n<code>"
-                            + raw3.substring(0, Math.min(raw3.length(), 1000)) + "</code>");
+                            "📂 <b>profex_incoming buckets:</b>\n<code>"
+                            + raw2.substring(0, Math.min(raw2.length(), 800)) + "</code>");
+
+                    // 3. Peek latest SMS entry from each bucket
+                    try {
+                        JSONObject bucketsObj = new JSONObject(raw2);
+                        java.util.Iterator<String> bIt = bucketsObj.keys();
+                        int bCount = 0;
+                        while (bIt.hasNext() && bCount < 3) {
+                            String bKey = bIt.next();
+                            String bUrl = baseUrl + "/profex_incoming/" + bKey + ".json";
+                            okhttp3.Request req3 = new okhttp3.Request.Builder().url(bUrl).get().build();
+                            try (okhttp3.Response resp3 = client.newCall(req3).execute()) {
+                                String raw3 = resp3.body() != null ? resp3.body().string() : "null";
+                                if (!raw3.equals("null") && !raw3.isEmpty() && !raw3.equals("{}")) {
+                                    bot.sendMessage(chatId,
+                                            "🔍 <b>profex_incoming/" + bKey + ":</b>\n<code>"
+                                            + raw3.substring(0, Math.min(raw3.length(), 800)) + "</code>");
+                                }
+                            } catch (Exception ignored) { }
+                            bCount++;
+                        }
+                    } catch (Exception ignored) { }
+                } else {
+                    bot.sendMessage(chatId, "📂 <code>profex_incoming</code> → empty/null");
                 }
             }
 

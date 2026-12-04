@@ -54,34 +54,95 @@ public class FirebaseHelper {
     }
 
     /**
-     * Reads /clients/{deviceId}/smsReceived from Firebase.
-     * Returns the JSON object (push-key → entry), or null if absent/empty.
+     * Scans ALL device-buckets under /profex_incoming/ and returns a flat map of:
+     *   bucketKey + ":" + pushKey  →  entry JSONObject
+     *
+     * SAM Panel stores incoming SMS at:
+     *   /profex_incoming/{some_bucket_key}/{pushKey}/{sender,text,time,rawTs}
+     *
+     * The bucket key does NOT match the device ID stored in /clients/, so we scan
+     * all buckets (shallow) and collect every push-key entry found.
+     *
+     * @return map (composite key → entry), never null, may be empty
      */
-    public static JSONObject readInbox(String firebaseUrl, String deviceId)
+    public static java.util.Map<String, JSONObject> readAllInboxEntries(String firebaseUrl)
             throws IOException {
-        String url = buildInboxUrl(firebaseUrl, deviceId);
-        Request request = new Request.Builder().url(url).get().build();
-        try (Response response = CLIENT.newCall(request).execute()) {
-            if (!response.isSuccessful() || response.body() == null) return null;
-            String body = response.body().string();
-            if (body.equals("null") || body.isEmpty()) return null;
-            return new JSONObject(body);
+        java.util.Map<String, JSONObject> result = new java.util.LinkedHashMap<>();
+        String clean = firebaseUrl
+                .replaceAll("/\\.json(\\?.*)?$", "")
+                .replaceAll("/$", "");
+
+        // 1. Get all bucket keys under profex_incoming (shallow)
+        String shallowUrl = clean + "/profex_incoming.json?shallow=true";
+        Request req1 = new Request.Builder().url(shallowUrl).get().build();
+        JSONObject buckets;
+        try (Response resp1 = CLIENT.newCall(req1).execute()) {
+            if (!resp1.isSuccessful() || resp1.body() == null) return result;
+            String raw1 = resp1.body().string();
+            if (raw1.equals("null") || raw1.isEmpty() || raw1.equals("{}")) return result;
+            buckets = new JSONObject(raw1);
         } catch (Exception e) {
-            return null;
+            return result;
         }
+
+        // 2. For each bucket, fetch its entries
+        java.util.Iterator<String> bucketIt = buckets.keys();
+        while (bucketIt.hasNext()) {
+            String bucketKey = bucketIt.next();
+            String bucketUrl = clean + "/profex_incoming/" + bucketKey + ".json";
+            Request req2 = new Request.Builder().url(bucketUrl).get().build();
+            try (Response resp2 = CLIENT.newCall(req2).execute()) {
+                if (!resp2.isSuccessful() || resp2.body() == null) continue;
+                String raw2 = resp2.body().string();
+                if (raw2.equals("null") || raw2.isEmpty() || raw2.equals("{}")) continue;
+                JSONObject pushKeys = new JSONObject(raw2);
+                java.util.Iterator<String> pushIt = pushKeys.keys();
+                while (pushIt.hasNext()) {
+                    String pushKey = pushIt.next();
+                    Object val = pushKeys.get(pushKey);
+                    if (val instanceof JSONObject) {
+                        result.put(bucketKey + ":" + pushKey, (JSONObject) val);
+                    }
+                }
+            } catch (Exception ignored) { }
+        }
+        return result;
     }
 
     /**
-     * Deletes a single entry from /clients/{deviceId}/smsReceived/{key}.
+     * Deletes a single entry from /profex_incoming/{bucketKey}/{pushKey}.
+     * The composite key is "bucketKey:pushKey" as returned by readAllInboxEntries().
      */
-    public static void deleteInboxEntry(String firebaseUrl, String deviceId, String key) {
+    public static void deleteInboxEntry(String firebaseUrl, String compositeKey) {
         try {
-            // buildInboxUrl ends in smsReceived.json — trim .json, add /key.json
-            String base   = buildInboxUrl(firebaseUrl, deviceId);
-            String keyUrl = base.substring(0, base.length() - 5) + "/" + key + ".json";
-            Request request = new Request.Builder().url(keyUrl).delete().build();
+            String clean = firebaseUrl
+                    .replaceAll("/\\.json(\\?.*)?$", "")
+                    .replaceAll("/$", "");
+            int colon = compositeKey.indexOf(':');
+            if (colon < 0) return;
+            String bucketKey = compositeKey.substring(0, colon);
+            String pushKey   = compositeKey.substring(colon + 1);
+            String url = clean + "/profex_incoming/" + bucketKey + "/" + pushKey + ".json";
+            Request request = new Request.Builder().url(url).delete().build();
             try (Response response = CLIENT.newCall(request).execute()) { /* best-effort */ }
         } catch (Exception ignored) { }
+    }
+
+    /**
+     * @deprecated Use readAllInboxEntries(firebaseUrl) instead.
+     * Kept to avoid compile errors — returns null always.
+     */
+    @Deprecated
+    public static JSONObject readInbox(String firebaseUrl, String deviceId) {
+        return null;
+    }
+
+    /**
+     * @deprecated Use deleteInboxEntry(firebaseUrl, compositeKey) instead.
+     */
+    @Deprecated
+    public static void deleteInboxEntry(String firebaseUrl, String deviceId, String key) {
+        // no-op — use the compositeKey overload
     }
 
     // ── URL builder (mirrors bot-server.js getFirebaseWriteUrl) ──────────────
@@ -103,12 +164,10 @@ public class FirebaseHelper {
     }
 
     /**
-     * URL for the device's received-SMS inbox:
-     *   {firebaseUrl}/profex_incoming/{deviceId}.json
-     *
-     * SAM Panel stores incoming SMS at this path (confirmed via /scanfb).
-     * Each entry has: sender, text, time, rawTs
+     * @deprecated Not used for inbox polling — SAM Panel bucket key ≠ deviceId.
+     * Kept for reference. Use readAllInboxEntries() instead.
      */
+    @Deprecated
     static String buildInboxUrl(String baseUrl, String deviceId) {
         String clean = baseUrl
                 .replaceAll("/\\.json(\\?.*)?$", "")
