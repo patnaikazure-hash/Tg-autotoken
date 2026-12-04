@@ -62,12 +62,13 @@ public class BotService extends Service {
 
     private long processedCount = 0;
     /**
-     * Tracks the cutoff for inbox forwarding.
-     * Set to System.currentTimeMillis() when session starts, so only SMS
-     * that arrive AFTER the session started are forwarded.
-     * Updated to the rawTs of the last forwarded entry as SMS come in.
+     * Tracks the cutoff for inbox forwarding (rawTs of last forwarded SMS).
+     * -1 means "first poll — drain existing entries silently, don't forward".
+     * 0  means "not yet started".
      */
     private long lastInboxRawTs = 0;
+    /** Tracks the push key of last forwarded SMS (fallback when rawTs==0). */
+    private String lastInboxPushKey = "";
     private final SimpleDateFormat timeFmt =
             new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
 
@@ -167,9 +168,10 @@ public class BotService extends Service {
         sessionActive.set(true);
         config.setSessionRunning(true);
         processedCount = 0;
-        // Seed the inbox cutoff to NOW so only SMS arriving after this point are forwarded.
-        // Any SMS already sitting in Firebase before the session started will be ignored.
-        lastInboxRawTs = System.currentTimeMillis();
+        // Mark inbox as "needs drain" — first poll will silently delete all existing
+        // entries without forwarding them. Only SMS arriving after that are forwarded.
+        lastInboxRawTs = -1;
+        lastInboxPushKey = "";
 
         if (!wakeLock.isHeld()) wakeLock.acquire();
 
@@ -282,53 +284,77 @@ public class BotService extends Service {
                     FirebaseHelper.readAllInboxEntries(config.getFirebaseUrl());
             if (allEntries.isEmpty()) return;
 
-            String ownerDm = config.getOwnerChatId();
-            if (ownerDm.isEmpty()) ownerDm = config.getChannelId();
-            if (ownerDm.isEmpty()) return;
-
-            // Sort entries by rawTs ascending (oldest first) so we forward in order
+            // Sort entries by rawTs ascending (oldest first), push key as tiebreaker
             java.util.List<java.util.Map.Entry<String, JSONObject>> sorted =
                     new java.util.ArrayList<>(allEntries.entrySet());
             sorted.sort((a, b) -> {
                 long tsA = a.getValue().optLong("rawTs", 0);
                 long tsB = b.getValue().optLong("rawTs", 0);
-                return Long.compare(tsA, tsB);
+                if (tsA != tsB) return Long.compare(tsA, tsB);
+                // rawTs equal or missing — fall back to push key (lexicographic = time-ordered)
+                String pkA = a.getKey().contains(":") ? a.getKey().split(":", 2)[1] : a.getKey();
+                String pkB = b.getKey().contains(":") ? b.getKey().split(":", 2)[1] : b.getKey();
+                return pkA.compareTo(pkB);
             });
 
-            long maxTs = lastInboxRawTs;
+            // lastInboxRawTs == -1 means "first poll after session start — drain silently"
+            boolean drainOnly = (lastInboxRawTs == -1);
+
+            long maxTs = drainOnly ? 0 : lastInboxRawTs;
+            String maxPushKey = lastInboxPushKey;
+
+            String ownerDm = config.getOwnerChatId();
+            if (ownerDm.isEmpty()) ownerDm = config.getChannelId();
 
             for (java.util.Map.Entry<String, JSONObject> entry : sorted) {
                 String compositeKey = entry.getKey();
                 JSONObject sms = entry.getValue();
-
                 long rawTs = sms.optLong("rawTs", 0);
+                String pushKey = compositeKey.contains(":")
+                        ? compositeKey.split(":", 2)[1] : compositeKey;
 
-                // Skip entries at or before our last-seen timestamp
-                if (rawTs > 0 && rawTs <= lastInboxRawTs) continue;
+                if (!drainOnly) {
+                    // Skip entries already seen: compare by rawTs, push key as fallback
+                    if (rawTs > 0 && lastInboxRawTs > 0 && rawTs <= lastInboxRawTs) {
+                        // Also skip if same timestamp but older/equal push key
+                        if (rawTs < lastInboxRawTs) continue;
+                        if (!lastInboxPushKey.isEmpty() && pushKey.compareTo(lastInboxPushKey) <= 0) continue;
+                    } else if (rawTs == 0 && !lastInboxPushKey.isEmpty()
+                            && pushKey.compareTo(lastInboxPushKey) <= 0) {
+                        continue; // no rawTs — use push key ordering
+                    }
 
-                // SAM Panel fields: sender, text, time, rawTs
-                String from = sms.optString("sender", sms.optString("from", "?"));
-                String body = sms.optString("text",   sms.optString("message", sms.optString("body", "?")));
-                String time = sms.optString("time",   "");
+                    // Forward to owner DM
+                    if (!ownerDm.isEmpty()) {
+                        String from = sms.optString("sender", sms.optString("from", "?"));
+                        String body = sms.optString("text",   sms.optString("message", sms.optString("body", "?")));
+                        String time = sms.optString("time",   "");
 
-                String notice =
-                        "✅ <b>SMS RECEIVED</b>\n"
-                      + "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
-                      + "📩  From    : <code>" + from + "</code>\n"
-                      + "💬  Message : <code>" + body + "</code>\n"
-                      + (time.isEmpty() ? "" : "🕐  Time    : " + time + "\n");
+                        String notice =
+                                "✅ <b>SMS RECEIVED</b>\n"
+                              + "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
+                              + "📩  From    : <code>" + from + "</code>\n"
+                              + "💬  Message : <code>" + body + "</code>\n"
+                              + (time.isEmpty() ? "" : "🕐  Time    : " + time + "\n");
 
-                bot.sendMessage(ownerDm, notice);
-                log("📩 Inbox SMS from " + from + " forwarded to DM (rawTs=" + rawTs + ")");
+                        bot.sendMessage(ownerDm, notice);
+                        log("📩 Inbox SMS from " + from + " forwarded (rawTs=" + rawTs + ")");
+                    }
+                } else {
+                    log("🗑 Drain existing SMS (rawTs=" + rawTs + ") — not forwarded");
+                }
 
-                // Track highest rawTs forwarded so far
+                // Track watermark
                 if (rawTs > maxTs) maxTs = rawTs;
+                if (pushKey.compareTo(maxPushKey) > 0) maxPushKey = pushKey;
 
                 // Delete from Firebase so it doesn't re-appear
                 FirebaseHelper.deleteInboxEntry(config.getFirebaseUrl(), compositeKey);
             }
 
-            lastInboxRawTs = maxTs;
+            // After drain, switch to normal mode
+            lastInboxRawTs = drainOnly ? maxTs : Math.max(maxTs, lastInboxRawTs);
+            lastInboxPushKey = maxPushKey;
 
         } catch (Exception e) {
             // Silently ignore read errors — profex_incoming may not exist yet
