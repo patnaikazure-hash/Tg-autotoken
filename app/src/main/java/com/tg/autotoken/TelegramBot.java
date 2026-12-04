@@ -57,7 +57,8 @@ public class TelegramBot {
             payload.put("chat_id",    chatId);
             payload.put("text",       text);
             payload.put("parse_mode", "HTML");
-            if (replyMarkup != null) {
+            if (replyMarkup != null && !replyMarkup.isEmpty()) {
+                // Works for both ReplyKeyboardMarkup and InlineKeyboardMarkup
                 payload.put("reply_markup", new JSONObject(replyMarkup));
             }
 
@@ -95,57 +96,52 @@ public class TelegramBot {
         } catch (Exception ignored) { }
     }
 
-    // ── Main config + control keyboard ────────────────────────────────────────
+    // ── Reply keyboard (bottom tray, like Fanta bot) ─────────────────────────
 
     /**
-     * Full bot menu: config buttons + session control.
-     * Shown on /start and after every config save.
+     * Returns a ReplyKeyboardMarkup JSON string — the persistent button tray
+     * shown at the bottom of the chat. Layout mirrors the Fanta auto-token bot:
      *
-     * Layout:
-     *  Row 1: [ 🔗 Set Firebase ]
-     *  Row 2: [ 📲 Set Device ID ]
-     *  Row 3: [ 📶 SIM 1 ]  [ 📶 SIM 2 ]
-     *  Row 4: [ ▶️ Start ]  [ ⏹ Stop ]  [ 📊 Status ]
+     *  Row 1: [ 🔥 Add Firebase ]  [ ⚙️ Setup Firebase ]
+     *  Row 2: [ 📲 Set Device ID ] [ 📶 SIM 1 / SIM 2  ]
+     *  Row 3: [        ▶️ Start Session               ]
+     *  Row 4: [ 📊 Status ]        [ 🗑️ Delete Firebase ]
+     *  Row 5: [            📖 Guide                   ]
      */
     public static String mainKeyboard(int currentSim, boolean sessionRunning) {
         try {
             JSONArray rows = new JSONArray();
 
-            // Row 1 — Firebase URL
-            JSONObject btnFirebase = new JSONObject();
-            btnFirebase.put("text",          "🔗 Set Firebase URL");
-            btnFirebase.put("callback_data", "cfg_firebase");
-            rows.put(new JSONArray().put(btnFirebase));
+            // Row 1 — Firebase
+            rows.put(new JSONArray()
+                    .put(btn("🔥 Add Firebase"))
+                    .put(btn("⚙️ Setup Firebase")));
 
-            // Row 2 — Device ID
-            JSONObject btnDevice = new JSONObject();
-            btnDevice.put("text",          "📲 Set Device ID");
-            btnDevice.put("callback_data", "cfg_device");
-            rows.put(new JSONArray().put(btnDevice));
+            // Row 2 — Device ID + SIM toggle
+            String simLabel = currentSim == 2 ? "📶 SIM 2 ✅" : "📶 SIM 1 ✅";
+            rows.put(new JSONArray()
+                    .put(btn("📲 Set Device ID"))
+                    .put(btn(simLabel)));
 
-            // Row 3 — SIM selector (checkmark on active)
-            JSONObject btnSim1 = new JSONObject();
-            btnSim1.put("text",          (currentSim == 1 ? "✅" : "📶") + " SIM 1");
-            btnSim1.put("callback_data", "cfg_sim1");
-            JSONObject btnSim2 = new JSONObject();
-            btnSim2.put("text",          (currentSim == 2 ? "✅" : "📶") + " SIM 2");
-            btnSim2.put("callback_data", "cfg_sim2");
-            rows.put(new JSONArray().put(btnSim1).put(btnSim2));
+            // Row 3 — Start / Stop session
+            String sessionBtn = sessionRunning ? "⏹ Stop Session" : "▶️ Start Session";
+            rows.put(new JSONArray()
+                    .put(btn(sessionBtn)));
 
-            // Row 4 — Session control
-            JSONObject btnStart = new JSONObject();
-            btnStart.put("text",          sessionRunning ? "🟢 Running" : "▶️ Start");
-            btnStart.put("callback_data", "cmd_start");
-            JSONObject btnStop = new JSONObject();
-            btnStop.put("text",          "⏹ Stop");
-            btnStop.put("callback_data", "cmd_stop");
-            JSONObject btnStatus = new JSONObject();
-            btnStatus.put("text",          "📊 Status");
-            btnStatus.put("callback_data", "cmd_status");
-            rows.put(new JSONArray().put(btnStart).put(btnStop).put(btnStatus));
+            // Row 4 — Status + Delete Firebase
+            rows.put(new JSONArray()
+                    .put(btn("📊 Status"))
+                    .put(btn("🗑️ Delete Firebase")));
+
+            // Row 5 — Guide
+            rows.put(new JSONArray()
+                    .put(btn("📖 Guide")));
 
             JSONObject keyboard = new JSONObject();
-            keyboard.put("inline_keyboard", rows);
+            keyboard.put("keyboard",          rows);
+            keyboard.put("resize_keyboard",   true);
+            keyboard.put("one_time_keyboard", false);
+            keyboard.put("persistent",        true);
             return keyboard.toString();
 
         } catch (Exception e) {
@@ -153,9 +149,14 @@ public class TelegramBot {
         }
     }
 
-    /** Legacy alias kept for BootReceiver / existing stop path */
+    private static JSONObject btn(String text) throws Exception {
+        JSONObject b = new JSONObject();
+        b.put("text", text);
+        return b;
+    }
+
+    /** Legacy alias — keeps BootReceiver / stop path working */
     public static String sessionKeyboard(boolean sessionRunning) {
-        // falls back to main keyboard with SIM 1 default if we don't know sim
         return mainKeyboard(1, sessionRunning);
     }
 

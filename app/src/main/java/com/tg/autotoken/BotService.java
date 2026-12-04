@@ -224,10 +224,17 @@ public class BotService extends Service {
         String text    = msg.optString("text", "").trim();
         if (text.isEmpty()) return;
 
-        // Commands override everything (including awaiting state)
+        // Commands (slash) override everything
         if (text.startsWith("/")) {
             awaitingInput.remove(chatId);
             handleCommand(chatId, text);
+            return;
+        }
+
+        // Reply-keyboard button taps arrive as plain text — route them first
+        if (isKeyboardButton(text)) {
+            awaitingInput.remove(chatId);
+            handleButtonText(chatId, text);
             return;
         }
 
@@ -278,23 +285,36 @@ public class BotService extends Service {
         broadcastState();
     }
 
-    // ── Callback handler ──────────────────────────────────────────────────────
+    // ── Keyboard button text matcher ──────────────────────────────────────────
 
-    private void handleCallback(String chatId, String data) {
-        switch (data) {
+    private boolean isKeyboardButton(String text) {
+        return text.equals("🔥 Add Firebase")
+            || text.equals("⚙️ Setup Firebase")
+            || text.equals("📲 Set Device ID")
+            || text.startsWith("📶 SIM")
+            || text.equals("▶️ Start Session")
+            || text.equals("⏹ Stop Session")
+            || text.equals("📊 Status")
+            || text.equals("🗑️ Delete Firebase")
+            || text.equals("📖 Guide");
+    }
 
-            case "cfg_firebase":
-                // Enter waiting state — next plain message from this chat = Firebase URL
+    // ── Reply-keyboard button handler ─────────────────────────────────────────
+
+    private void handleButtonText(String chatId, String text) {
+        switch (text) {
+
+            case "🔥 Add Firebase":
+            case "⚙️ Setup Firebase":
                 awaitingInput.put(chatId, AWAIT_FIREBASE);
                 bot.sendMessage(chatId,
-                        "🔗 <b>Set Firebase URL</b>\n\n"
-                      + "Send me the Firebase Realtime Database URL.\n"
+                        "🔥 <b>Set Firebase URL</b>\n\n"
+                      + "Send me the Firebase Realtime Database base URL.\n"
                       + "Example:\n"
                       + "<code>https://your-project-default-rtdb.firebaseio.com</code>");
                 break;
 
-            case "cfg_device":
-                // Enter waiting state — next plain message = Device ID
+            case "📲 Set Device ID":
                 awaitingInput.put(chatId, AWAIT_DEVICE);
                 bot.sendMessage(chatId,
                         "📲 <b>Set Device ID</b>\n\n"
@@ -302,19 +322,19 @@ public class BotService extends Service {
                       + "Example: <code>device_abc123</code>");
                 break;
 
-            case "cfg_sim1":
-                config.setSim(1);
-                log("📶 SIM set to 1");
-                sendMainMenu(chatId, "✅ SIM 1 selected.");
+            default:
+                if (text.startsWith("📶 SIM")) {
+                    // Button shows current SIM — tap toggles to the OTHER one
+                    int currentSim = text.contains("2") ? 2 : 1;
+                    int newSim = (currentSim == 1) ? 2 : 1;
+                    config.setSim(newSim);
+                    log("📶 SIM toggled to " + newSim);
+                    sendMainMenu(chatId, "✅ Switched to SIM " + newSim + ".");
+                    return;
+                }
                 break;
 
-            case "cfg_sim2":
-                config.setSim(2);
-                log("📶 SIM set to 2");
-                sendMainMenu(chatId, "✅ SIM 2 selected.");
-                break;
-
-            case "cmd_start":
+            case "▶️ Start Session":
                 if (running.get()) {
                     sendMainMenu(chatId, "🟢 Session is already running.");
                 } else {
@@ -322,14 +342,50 @@ public class BotService extends Service {
                 }
                 break;
 
-            case "cmd_stop":
-                bot.sendMessage(chatId, "⏹ Stopping session…");
+            case "⏹ Stop Session":
+                bot.sendMessage(chatId, "⏹ Stopping session…",
+                        TelegramBot.mainKeyboard(config.getSim(), false));
                 stopSession();
                 break;
 
-            case "cmd_status":
+            case "📊 Status":
                 sendMainMenu(chatId, null);
                 break;
+
+            case "🗑️ Delete Firebase":
+                config.setFirebaseUrl("");
+                config.setDeviceId("");
+                log("🗑️ Firebase config cleared");
+                sendMainMenu(chatId, "🗑️ Firebase URL and Device ID cleared.");
+                break;
+
+            case "📖 Guide":
+                bot.sendMessage(chatId,
+                        "📖 <b>How to use Tg AutoToken</b>\n\n"
+                      + "1️⃣ Tap <b>🔥 Add Firebase</b> and send your Firebase URL\n"
+                      + "2️⃣ Tap <b>📲 Set Device ID</b> and send your Device ID\n"
+                      + "3️⃣ Select SIM slot with the <b>📶 SIM</b> button\n"
+                      + "4️⃣ Tap <b>▶️ Start Session</b>\n"
+                      + "5️⃣ Forward SMS/token messages into this chat\n\n"
+                      + "<b>Supported formats:</b>\n"
+                      + "• 📱 BYPASS SMS\n"
+                      + "• 📩 Intercepted SMS\n"
+                      + "• 🔑 SkillX Token\n"
+                      + "• 📶 Airtel Token\n"
+                      + "• Standard OTP SMS",
+                        TelegramBot.mainKeyboard(config.getSim(), running.get()));
+                break;
+        }
+    }
+
+    // ── Inline callback handler (kept for any legacy inline buttons) ──────────
+
+    private void handleCallback(String chatId, String data) {
+        // Legacy inline button support — routes to same logic as button text
+        switch (data) {
+            case "cmd_start":  handleButtonText(chatId, "▶️ Start Session"); break;
+            case "cmd_stop":   handleButtonText(chatId, "⏹ Stop Session");  break;
+            case "cmd_status": handleButtonText(chatId, "📊 Status");        break;
         }
     }
 
