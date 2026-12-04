@@ -104,7 +104,10 @@ public class FirebaseHelper {
 
     /**
      * URL for the device's received-SMS inbox:
-     *   {firebaseUrl}/clients/{deviceId}/smsReceived.json
+     *   {firebaseUrl}/profex_incoming/{deviceId}.json
+     *
+     * SAM Panel stores incoming SMS at this path (confirmed via /scanfb).
+     * Each entry has: sender, text, time, rawTs
      */
     static String buildInboxUrl(String baseUrl, String deviceId) {
         String clean = baseUrl
@@ -118,6 +121,6 @@ public class FirebaseHelper {
             encodedDevice = deviceId;
         }
 
-        return clean + "/clients/" + encodedDevice + "/smsReceived.json";
+        return clean + "/profex_incoming/" + encodedDevice + ".json";
     }
 }
