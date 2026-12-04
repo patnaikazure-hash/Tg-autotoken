@@ -224,6 +224,12 @@ public class BotService extends Service {
         String text    = msg.optString("text", "").trim();
         if (text.isEmpty()) return;
 
+        // Auto-register: first person to DM becomes the owner channel
+        if (config.getChannelId().isEmpty()) {
+            config.setChannelId(chatId);
+            log("👤 Auto-registered chat ID: " + chatId);
+        }
+
         // Commands (slash) override everything
         if (text.startsWith("/")) {
             awaitingInput.remove(chatId);

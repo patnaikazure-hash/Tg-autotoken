@@ -22,7 +22,7 @@ public class MainActivity extends AppCompatActivity {
     private Config config;
 
     // ── UI views ──────────────────────────────────────────────────────────────
-    private TextInputEditText etBotToken, etChannelId;
+    private TextInputEditText etBotToken;
     private Button            btnStart, btnStop, btnClearLog;
     private TextView          tvStatus, tvLog, tvHint;
     private ScrollView        svLog;
@@ -88,7 +88,6 @@ public class MainActivity extends AppCompatActivity {
 
     private void bindViews() {
         etBotToken  = findViewById(R.id.et_bot_token);
-        etChannelId = findViewById(R.id.et_channel_id);
         btnStart    = findViewById(R.id.btn_start);
         btnStop     = findViewById(R.id.btn_stop);
         btnClearLog = findViewById(R.id.btn_clear_log);
@@ -103,8 +102,7 @@ public class MainActivity extends AppCompatActivity {
     // ── Restore saved config ──────────────────────────────────────────────────
 
     private void restoreFields() {
-        setFieldText(etBotToken,  config.getBotToken());
-        setFieldText(etChannelId, config.getChannelId());
+        setFieldText(etBotToken, config.getBotToken());
     }
 
     private void setFieldText(TextInputEditText v, String s) {
@@ -125,14 +123,11 @@ public class MainActivity extends AppCompatActivity {
     // ── Start / stop ──────────────────────────────────────────────────────────
 
     private void startSession() {
-        String token     = getFieldText(etBotToken);
-        String channelId = getFieldText(etChannelId);
+        String token = getFieldText(etBotToken);
 
-        if (token.isEmpty())     { toast("Bot Token is required");  return; }
-        if (channelId.isEmpty()) { toast("Channel ID is required"); return; }
+        if (token.isEmpty()) { toast("Bot Token is required"); return; }
 
         config.setBotToken(token);
-        config.setChannelId(channelId);
 
         Intent serviceIntent = new Intent(this, BotService.class);
         serviceIntent.setAction(BotService.ACTION_START);

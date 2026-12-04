@@ -26,7 +26,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="Configure everything else via Telegram buttons"
+            android:text="Just paste your Bot Token — DM the bot to auto-link"
             android:textColor="@color/text_dim"
             android:textSize="13sp"
             android:gravity="center"
@@ -98,23 +98,6 @@
 
                 </com.google.android.material.textfield.TextInputLayout>
 
-                <!-- Channel / Chat ID -->
-                <com.google.android.material.textfield.TextInputLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:hint="Channel / Chat ID"
-                    style="@style/InputStyle">
-
-                    <com.google.android.material.textfield.TextInputEditText
-                        android:id="@+id/et_channel_id"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:inputType="textNoSuggestions"
-                        android:textColor="@color/text_primary"
-                        android:textColorHint="@color/text_dim"
-                        android:textSize="14sp"/>
-
-                </com.google.android.material.textfield.TextInputLayout>
 
             </LinearLayout>
         </androidx.cardview.widget.CardView>

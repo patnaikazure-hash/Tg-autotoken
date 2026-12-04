@@ -44,12 +44,12 @@ public class Config {
     // ── validation ────────────────────────────────────────────────────────────
 
     /**
-     * Minimum to start the bot polling loop — only token + channel required.
-     * Firebase URL and Device ID are set via Telegram inline buttons later.
+     * Minimum to start the bot polling loop — only the bot token is required.
+     * Channel ID is auto-detected from the first incoming DM.
+     * Firebase URL and Device ID are set via Telegram buttons after first contact.
      */
     public boolean isValid() {
-        return !getBotToken().isEmpty()
-            && !getChannelId().isEmpty();
+        return !getBotToken().isEmpty();
     }
 
     /**
