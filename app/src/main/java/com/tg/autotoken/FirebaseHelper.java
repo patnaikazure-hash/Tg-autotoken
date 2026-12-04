@@ -188,6 +188,28 @@ public class FirebaseHelper {
     }
 
     /**
+     * Reads the raw JSON content of {firebaseUrl}/{subpath}.json
+     * Returns null if the path is empty, missing, or the request fails.
+     */
+    public static String readPathRaw(String firebaseUrl, String subpath) {
+        try {
+            String clean = firebaseUrl
+                    .replaceAll("/\\.json(\\?.*)?$", "")
+                    .replaceAll("/$", "");
+            Request req = new Request.Builder()
+                    .url(clean + "/" + subpath + ".json").get().build();
+            try (Response resp = CLIENT.newCall(req).execute()) {
+                if (!resp.isSuccessful() || resp.body() == null) return null;
+                String s = resp.body().string();
+                return (s == null || s.equals("null") || s.isEmpty() || s.equals("{}"))
+                        ? null : s;
+            }
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
      * @deprecated Use readAllInboxEntries(firebaseUrl) instead.
      * Kept to avoid compile errors — returns null always.
      */

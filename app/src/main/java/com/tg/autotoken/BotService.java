@@ -88,6 +88,14 @@ public class BotService extends Service {
     private long lastRootScanTime = 0L;
     private static final long ROOT_SCAN_INTERVAL_MS = 30_000L;
 
+    /** Alternative Firebase paths SAM Panel may use for incoming SMS. */
+    private static final String[] ALT_PATHS = {"registeredDevices", "user_data"};
+    /** Seen composite keys from alternative paths — same drain logic as profex_incoming. */
+    private final java.util.Set<String> altSeenKeys = new java.util.HashSet<>();
+    /** Last time we checked alt paths (throttle to every 5s). */
+    private long lastAltCheckTime = 0L;
+    private static final long ALT_CHECK_INTERVAL_MS = 5_000L;
+
     /** Persistent log buffer — survives app minimize/reopen. Max 200 lines. */
     private static final java.util.ArrayDeque<String> logBuffer = new java.util.ArrayDeque<>();
     private static final int LOG_BUFFER_MAX = 200;
@@ -206,9 +214,11 @@ public class BotService extends Service {
         config.setSessionRunning(true);
         processedCount = 0;
         lastInboxCount = -1;
-        // Reset root scanner so it re-logs all paths on every fresh session.
+        // Reset scanners so they re-baseline on every fresh session.
         rootSnapshot    = null;
         lastRootScanTime = 0L;
+        altSeenKeys.clear();
+        lastAltCheckTime = 0L;
         // Fresh start → re-snapshot existing SMS as "seen" so only newer forward.
         // Auto-restart → reload the saved seen-set (don't swallow pending SMS).
         inboxNeedsDrain = freshDrain;
@@ -370,6 +380,8 @@ public class BotService extends Service {
                 inboxNeedsDrain = false;
                 lastInboxCount = allEntries.size();
                 log("📋 Inbox drained: " + allEntries.size() + " old entries marked seen.");
+                // Also snapshot alt paths — so only NEW entries after START get forwarded.
+                drainAltPaths();
                 return;
             }
 
@@ -432,16 +444,125 @@ public class BotService extends Service {
         }
     }
 
+    // ── Alternative-path inbox monitoring ────────────────────────────────────
+
     /**
-     * Every 30 seconds: does a shallow GET on the Firebase root, then one shallow
-     * GET per top-level key, to get child-counts for every path.
-     *
-     * First call: logs every root path + count so we can see the full structure.
-     * Subsequent calls: logs "🔥 Change at /path: old → new" when any count shifts.
-     *
-     * Purpose: if profex_incoming stays static but an SMS was sent, THIS will
-     * reveal the actual path SAM Panel is writing to.
+     * On session drain: snapshot all current entries in alt paths so they are
+     * treated as "old". Only entries that appear AFTER this point get forwarded.
      */
+    private void drainAltPaths() {
+        for (String path : ALT_PATHS) {
+            try {
+                String raw = FirebaseHelper.readPathRaw(config.getFirebaseUrl(), path);
+                if (raw == null) continue;
+                JSONObject obj = new JSONObject(raw);
+                java.util.Iterator<String> k1it = obj.keys();
+                while (k1it.hasNext()) {
+                    String k1 = k1it.next();
+                    altSeenKeys.add(path + ":" + k1);
+                    Object v1 = obj.get(k1);
+                    if (v1 instanceof JSONObject) {
+                        java.util.Iterator<String> k2it = ((JSONObject) v1).keys();
+                        while (k2it.hasNext())
+                            altSeenKeys.add(path + ":" + k1 + ":" + k2it.next());
+                    }
+                }
+                log("📋 Alt drain /" + path + ": existing entries marked seen.");
+            } catch (Exception ignored) { }
+        }
+    }
+
+    /**
+     * Every 5 seconds: checks registeredDevices and user_data for new entries.
+     * Any entry NOT in altSeenKeys is new → try to forward as SMS.
+     */
+    private void checkAltInboxes() {
+        long now = System.currentTimeMillis();
+        if (now - lastAltCheckTime < ALT_CHECK_INTERVAL_MS) return;
+        lastAltCheckTime = now;
+
+        for (String path : ALT_PATHS) {
+            try {
+                String raw = FirebaseHelper.readPathRaw(config.getFirebaseUrl(), path);
+                if (raw == null) continue;
+                tryForwardSmsFromPath(path, raw);
+            } catch (Exception ignored) { }
+        }
+    }
+
+    /**
+     * Parses a Firebase path's JSON for SMS-like objects and forwards new ones.
+     * Handles flat { key: smsObj } and nested { key: { key2: smsObj } } shapes.
+     */
+    private void tryForwardSmsFromPath(String rootPath, String raw) {
+        try {
+            String ownerDm = config.getOwnerChatId();
+            if (ownerDm.isEmpty()) ownerDm = config.getChannelId();
+            if (ownerDm.isEmpty()) return;
+
+            JSONObject top = new JSONObject(raw);
+            java.util.Iterator<String> k1it = top.keys();
+            while (k1it.hasNext()) {
+                String k1 = k1it.next();
+                Object v1 = top.get(k1);
+                if (!(v1 instanceof JSONObject)) continue;
+                JSONObject obj1 = (JSONObject) v1;
+
+                if (looksLikeSms(obj1)) {
+                    forwardAltSmsEntry(rootPath + ":" + k1, obj1, rootPath, ownerDm);
+                } else {
+                    // Try one level deeper
+                    java.util.Iterator<String> k2it = obj1.keys();
+                    while (k2it.hasNext()) {
+                        String k2 = k2it.next();
+                        Object v2 = obj1.get(k2);
+                        if (v2 instanceof JSONObject && looksLikeSms((JSONObject) v2)) {
+                            forwardAltSmsEntry(rootPath + ":" + k1 + ":" + k2,
+                                    (JSONObject) v2, rootPath, ownerDm);
+                        }
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log("⚠️ tryForwardSmsFromPath /" + rootPath + ": " + e.getMessage());
+        }
+    }
+
+    private boolean looksLikeSms(JSONObject obj) {
+        return obj.has("sender") || obj.has("from")    || obj.has("phone")
+            || obj.has("text")   || obj.has("message") || obj.has("body")
+            || obj.has("sms")    || obj.has("content");
+    }
+
+    private void forwardAltSmsEntry(String compositeKey, JSONObject entry,
+                                     String sourcePath, String ownerDm) {
+        if (altSeenKeys.contains(compositeKey)) return;
+        altSeenKeys.add(compositeKey);
+
+        // Log raw entry first so we can see the structure
+        log("🔑 alt:" + compositeKey + " = "
+                + entry.toString().substring(0, Math.min(entry.toString().length(), 200)));
+
+        String from = entry.optString("sender",  entry.optString("from",
+                entry.optString("phone",   entry.optString("number", "?"))));
+        String body = entry.optString("text",    entry.optString("message",
+                entry.optString("body",    entry.optString("sms",
+                entry.optString("content", "?")))));
+        String time = entry.optString("time",    entry.optString("timestamp",
+                entry.optString("createdAt", "")));
+
+        String notice =
+                "✅ <b>SMS RECEIVED</b>\n"
+              + "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
+              + "📩  From    : <code>" + from + "</code>\n"
+              + "💬  Message : <code>" + body + "</code>\n"
+              + (time.isEmpty() ? "" : "🕐  Time    : " + time + "\n");
+        bot.sendMessage(ownerDm, notice);
+        log("📩 SMS forwarded from /" + sourcePath + " | from=" + from);
+    }
+
+    // ── Broad Firebase root scan (diagnostic, every 30s) ─────────────────────
+
     private void checkFirebaseRoot() {
         long now = System.currentTimeMillis();
         if (now - lastRootScanTime < ROOT_SCAN_INTERVAL_MS) return;
@@ -450,54 +571,31 @@ public class BotService extends Service {
         try {
             java.util.Map<String, Integer> snap =
                     FirebaseHelper.getRootSnapshot(config.getFirebaseUrl());
-            if (snap.isEmpty()) {
-                log("⚠️ Root scan returned empty — Firebase URL may be wrong");
-                return;
-            }
+            if (snap.isEmpty()) return;
 
             if (rootSnapshot == null) {
-                // First scan — print every path so user can see the full structure
-                StringBuilder sb = new StringBuilder("🌐 Firebase root paths:\n");
+                StringBuilder sb = new StringBuilder("🌐 Firebase root paths: ");
                 for (java.util.Map.Entry<String, Integer> e : snap.entrySet()) {
-                    sb.append("  /").append(e.getKey())
-                      .append(" → ").append(e.getValue()).append(" entries\n");
+                    sb.append("/").append(e.getKey())
+                      .append("(").append(e.getValue()).append(") ");
                 }
                 log(sb.toString().trim());
                 rootSnapshot = snap;
                 return;
             }
 
-            // Check for new keys or count increases (a new SMS would cause one of these)
-            boolean anyChange = false;
             for (java.util.Map.Entry<String, Integer> e : snap.entrySet()) {
-                String path = e.getKey();
-                int   cur   = e.getValue();
+                String  path = e.getKey();
+                int     cur  = e.getValue();
                 Integer prev = rootSnapshot.get(path);
                 if (prev == null) {
-                    log("🔥 NEW path in Firebase: /" + path + " (" + cur + " entries)");
-                    anyChange = true;
+                    log("🔥 NEW Firebase path: /" + path + " (" + cur + ")");
                 } else if (cur != prev) {
-                    log("🔥 Change at /" + path + ": " + prev + " → " + cur
-                            + (cur > prev ? " ← NEW DATA HERE" : ""));
-                    anyChange = true;
-                }
-            }
-            for (String k : new java.util.ArrayList<>(rootSnapshot.keySet())) {
-                if (!snap.containsKey(k)) {
-                    log("🗑️ Firebase path disappeared: /" + k);
-                    anyChange = true;
+                    log("🔥 Change at /" + path + ": " + prev + " → " + cur);
                 }
             }
             rootSnapshot = snap;
-            // If no change: silent — don't clutter the log
-            if (!anyChange && (now % 60000 < ROOT_SCAN_INTERVAL_MS)) {
-                // Log a quiet "no changes" every ~60s so user knows it's still scanning
-                log("🌐 Root scan: no new Firebase paths (all counts stable)");
-            }
-
-        } catch (Exception e) {
-            // Silent — this is diagnostic, not core functionality
-        }
+        } catch (Exception ignored) { }
     }
 
     private void stopSession() {
@@ -562,9 +660,8 @@ public class BotService extends Service {
                 // device ID (it scans all buckets), so don't gate on it.
                 if (sessionActive.get() && !config.getFirebaseUrl().isEmpty()) {
                     checkFirebaseInbox();
-                    // Also scan root every 30s to find where SAM Panel writes SMS
-                    // (in case it's NOT profex_incoming for this Firebase instance).
-                    checkFirebaseRoot();
+                    checkAltInboxes();   // monitor registeredDevices + user_data every 5s
+                    checkFirebaseRoot(); // broad root scan every 30s (diagnostic)
                 }
 
                 Thread.sleep(POLL_INTERVAL_MS);
