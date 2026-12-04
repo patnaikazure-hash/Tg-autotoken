@@ -201,19 +201,39 @@ public class TelegramBot {
 
     public static String buildSuccessReply(String type, String to, int sim,
                                             String deviceId, String message,
+                                            String time, long totalProcessed) {
+        // Extract speed (ms) from time string like "14:32:01 (34ms)"
+        String speed = "—";
+        int msStart = time.lastIndexOf('(');
+        int msEnd   = time.lastIndexOf(')');
+        if (msStart >= 0 && msEnd > msStart) {
+            speed = time.substring(msStart + 1, msEnd);
+        }
+
+        String delivers = totalProcessed + "x delivered ✓✓✓";
+
+        return "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
+             + "   ✅  <b>DISPATCH SUCCESS</b>\n"
+             + "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
+             + "📨  To      : <code>" + to + "</code>\n"
+             + "💬  Message : <code>" + message + "</code>\n"
+             + "📡  Via     : SIM " + sim + "\n"
+             + "⚡  Speed   : " + speed + "\n"
+             + "🔁  Sends   : " + delivers + "\n";
+    }
+
+    /** Back-compat overload without totalProcessed */
+    public static String buildSuccessReply(String type, String to, int sim,
+                                            String deviceId, String message,
                                             String time) {
-        String preview = message.length() > 60 ? message.substring(0, 60) + "…" : message;
-        return "✅ <b>" + type + " Sent Successfully!</b>\n\n"
-             + "📱 To: <code>" + to + "</code>\n"
-             + "📶 SIM: " + sim + "\n"
-             + "📲 Device: <code>" + deviceId + "</code>\n"
-             + "💬 Preview: " + preview + "\n"
-             + "🕐 " + time;
+        return buildSuccessReply(type, to, sim, deviceId, message, time, 0);
     }
 
     public static String buildErrorReply(String type, String to, String reason) {
-        return "❌ <b>" + type + " Failed</b>\n\n"
-             + "📱 To: <code>" + to + "</code>\n"
-             + "⚠️ " + reason;
+        return "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
+             + "   ❌  <b>DISPATCH FAILED</b>\n"
+             + "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
+             + "📨  To      : <code>" + to + "</code>\n"
+             + "⚠️  Reason  : " + reason + "\n";
     }
 }

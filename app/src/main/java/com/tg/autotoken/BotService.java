@@ -122,6 +122,12 @@ public class BotService extends Service {
             return;
         }
 
+        // Guard: if already active, do nothing (prevents double-tap starting twice)
+        if (sessionActive.get()) {
+            log("⚠️ startSession() called but session already active — ignored");
+            return;
+        }
+
         sessionActive.set(true);
         config.setSessionRunning(true);
         processedCount = 0;
@@ -142,8 +148,10 @@ public class BotService extends Service {
 
             final long snap = processedCount;
             executor.submit(() -> {
+                String chatId  = config.getOwnerChatId().isEmpty()
+                        ? config.getChannelId() : config.getOwnerChatId();
                 String keyboard = TelegramBot.mainKeyboard(config.getSim(), true);
-                bot.sendMessage(config.getChannelId(),
+                bot.sendMessage(chatId,
                         TelegramBot.buildMenuText(
                                 config.getFirebaseUrl(), config.getDeviceId(),
                                 config.getChannelId(),
@@ -156,8 +164,10 @@ public class BotService extends Service {
             // Poll loop already running (resumed after Stop Session) — just send updated menu
             final long snap = processedCount;
             executor.submit(() -> {
+                String chatId  = config.getOwnerChatId().isEmpty()
+                        ? config.getChannelId() : config.getOwnerChatId();
                 String keyboard = TelegramBot.mainKeyboard(config.getSim(), true);
-                bot.sendMessage(config.getChannelId(),
+                bot.sendMessage(chatId,
                         TelegramBot.buildMenuText(
                                 config.getFirebaseUrl(), config.getDeviceId(),
                                 config.getChannelId(),
@@ -315,7 +325,7 @@ public class BotService extends Service {
                 processedCount++;
                 bot.sendMessage(ownerDm, TelegramBot.buildSuccessReply(
                         parsed.type, parsed.to, config.getSim(),
-                        config.getDeviceId(), parsed.message, time));
+                        config.getDeviceId(), parsed.message, time, processedCount));
                 log("✅ Channel token sent to Firebase in " + elapsed + "ms");
             } else {
                 bot.sendMessage(ownerDm, TelegramBot.buildErrorReply(
@@ -381,7 +391,7 @@ public class BotService extends Service {
             processedCount++;
             bot.sendMessage(chatId, TelegramBot.buildSuccessReply(
                     parsed.type, parsed.to, config.getSim(),
-                    config.getDeviceId(), parsed.message, time));
+                    config.getDeviceId(), parsed.message, time, processedCount));
             log("✅ Sent to Firebase in " + elapsed + "ms");
         } else {
             bot.sendMessage(chatId, TelegramBot.buildErrorReply(
