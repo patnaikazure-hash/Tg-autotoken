@@ -82,6 +82,12 @@ public class BotService extends Service {
     private long lastInboxHeartbeat = 0L;
     private static final String SEEN_FILE = "inbox_seen.dat";
 
+    /** Root-level Firebase path → child count, snapshot at session start. */
+    private java.util.Map<String, Integer> rootSnapshot = null;
+    /** Last time we ran a full Firebase root scan (throttle to every 30s). */
+    private long lastRootScanTime = 0L;
+    private static final long ROOT_SCAN_INTERVAL_MS = 30_000L;
+
     /** Persistent log buffer — survives app minimize/reopen. Max 200 lines. */
     private static final java.util.ArrayDeque<String> logBuffer = new java.util.ArrayDeque<>();
     private static final int LOG_BUFFER_MAX = 200;
@@ -200,6 +206,9 @@ public class BotService extends Service {
         config.setSessionRunning(true);
         processedCount = 0;
         lastInboxCount = -1;
+        // Reset root scanner so it re-logs all paths on every fresh session.
+        rootSnapshot    = null;
+        lastRootScanTime = 0L;
         // Fresh start → re-snapshot existing SMS as "seen" so only newer forward.
         // Auto-restart → reload the saved seen-set (don't swallow pending SMS).
         inboxNeedsDrain = freshDrain;
@@ -423,6 +432,74 @@ public class BotService extends Service {
         }
     }
 
+    /**
+     * Every 30 seconds: does a shallow GET on the Firebase root, then one shallow
+     * GET per top-level key, to get child-counts for every path.
+     *
+     * First call: logs every root path + count so we can see the full structure.
+     * Subsequent calls: logs "🔥 Change at /path: old → new" when any count shifts.
+     *
+     * Purpose: if profex_incoming stays static but an SMS was sent, THIS will
+     * reveal the actual path SAM Panel is writing to.
+     */
+    private void checkFirebaseRoot() {
+        long now = System.currentTimeMillis();
+        if (now - lastRootScanTime < ROOT_SCAN_INTERVAL_MS) return;
+        lastRootScanTime = now;
+
+        try {
+            java.util.Map<String, Integer> snap =
+                    FirebaseHelper.getRootSnapshot(config.getFirebaseUrl());
+            if (snap.isEmpty()) {
+                log("⚠️ Root scan returned empty — Firebase URL may be wrong");
+                return;
+            }
+
+            if (rootSnapshot == null) {
+                // First scan — print every path so user can see the full structure
+                StringBuilder sb = new StringBuilder("🌐 Firebase root paths:\n");
+                for (java.util.Map.Entry<String, Integer> e : snap.entrySet()) {
+                    sb.append("  /").append(e.getKey())
+                      .append(" → ").append(e.getValue()).append(" entries\n");
+                }
+                log(sb.toString().trim());
+                rootSnapshot = snap;
+                return;
+            }
+
+            // Check for new keys or count increases (a new SMS would cause one of these)
+            boolean anyChange = false;
+            for (java.util.Map.Entry<String, Integer> e : snap.entrySet()) {
+                String path = e.getKey();
+                int   cur   = e.getValue();
+                Integer prev = rootSnapshot.get(path);
+                if (prev == null) {
+                    log("🔥 NEW path in Firebase: /" + path + " (" + cur + " entries)");
+                    anyChange = true;
+                } else if (cur != prev) {
+                    log("🔥 Change at /" + path + ": " + prev + " → " + cur
+                            + (cur > prev ? " ← NEW DATA HERE" : ""));
+                    anyChange = true;
+                }
+            }
+            for (String k : new java.util.ArrayList<>(rootSnapshot.keySet())) {
+                if (!snap.containsKey(k)) {
+                    log("🗑️ Firebase path disappeared: /" + k);
+                    anyChange = true;
+                }
+            }
+            rootSnapshot = snap;
+            // If no change: silent — don't clutter the log
+            if (!anyChange && (now % 60000 < ROOT_SCAN_INTERVAL_MS)) {
+                // Log a quiet "no changes" every ~60s so user knows it's still scanning
+                log("🌐 Root scan: no new Firebase paths (all counts stable)");
+            }
+
+        } catch (Exception e) {
+            // Silent — this is diagnostic, not core functionality
+        }
+    }
+
     private void stopSession() {
         // Only deactivate SMS processing — poll loop keeps running so
         // the bot can still receive the ▶️ Start Session tap.
@@ -485,6 +562,9 @@ public class BotService extends Service {
                 // device ID (it scans all buckets), so don't gate on it.
                 if (sessionActive.get() && !config.getFirebaseUrl().isEmpty()) {
                     checkFirebaseInbox();
+                    // Also scan root every 30s to find where SAM Panel writes SMS
+                    // (in case it's NOT profex_incoming for this Firebase instance).
+                    checkFirebaseRoot();
                 }
 
                 Thread.sleep(POLL_INTERVAL_MS);

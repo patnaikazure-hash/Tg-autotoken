@@ -129,6 +129,65 @@ public class FirebaseHelper {
     }
 
     /**
+     * Scans the Firebase root (shallow) and returns a map of:
+     *   top-level key  →  number of immediate children
+     *
+     * Used by build-40's root-change detector to find which Firebase path
+     * gains new entries when an SMS arrives (in case SAM Panel no longer
+     * writes to /profex_incoming/).
+     *
+     * Makes N+1 HTTP requests (1 root + 1 per top-level key) — call at most
+     * once every 30 seconds.
+     */
+    public static java.util.Map<String, Integer> getRootSnapshot(String firebaseUrl) {
+        java.util.Map<String, Integer> result = new java.util.LinkedHashMap<>();
+        try {
+            String clean = firebaseUrl
+                    .replaceAll("/\\.json(\\?.*)?$", "")
+                    .replaceAll("/$", "");
+
+            // 1. Shallow root fetch → { "profex_incoming": true, "clients": true, … }
+            Request rootReq = new Request.Builder()
+                    .url(clean + "/.json?shallow=true").get().build();
+            String rootJson;
+            try (Response resp = CLIENT.newCall(rootReq).execute()) {
+                if (!resp.isSuccessful() || resp.body() == null) return result;
+                rootJson = resp.body().string();
+            }
+            if (rootJson == null || rootJson.equals("null")
+                    || rootJson.isEmpty() || rootJson.equals("{}")) return result;
+
+            JSONObject root = new JSONObject(rootJson);
+            java.util.Iterator<String> keyIt = root.keys();
+            while (keyIt.hasNext()) {
+                String key = keyIt.next();
+                // 2. Shallow fetch per key → count immediate children
+                try {
+                    Request subReq = new Request.Builder()
+                            .url(clean + "/" + key + ".json?shallow=true").get().build();
+                    try (Response subResp = CLIENT.newCall(subReq).execute()) {
+                        if (!subResp.isSuccessful() || subResp.body() == null) {
+                            result.put(key, -1);
+                            continue;
+                        }
+                        String sub = subResp.body().string();
+                        if (sub == null || sub.equals("null") || sub.isEmpty()) {
+                            result.put(key, 0);
+                        } else if (sub.startsWith("{")) {
+                            result.put(key, new JSONObject(sub).length());
+                        } else {
+                            result.put(key, 1); // scalar value
+                        }
+                    }
+                } catch (Exception ignored) {
+                    result.put(key, -1);
+                }
+            }
+        } catch (Exception ignored) { /* silent — caller logs if needed */ }
+        return result;
+    }
+
+    /**
      * @deprecated Use readAllInboxEntries(firebaseUrl) instead.
      * Kept to avoid compile errors — returns null always.
      */
