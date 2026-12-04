@@ -734,8 +734,80 @@ public class BotService extends Service {
                 bot.sendMessage(chatId, "⏹ Stopping session…");
                 stopSession();
                 break;
+            case "/scanfb":
+                handleScanFb(chatId);
+                break;
             default:
                 break;
+        }
+    }
+
+    /**
+     * Debug: reads the entire device node from Firebase and reports all keys found.
+     * Use this to discover what path SAM Panel writes incoming SMS to.
+     * Usage: /scanfb
+     */
+    private void handleScanFb(String chatId) {
+        if (!config.isFullyConfigured()) {
+            bot.sendMessage(chatId, "⚠️ Firebase URL and Device ID must be set first.");
+            return;
+        }
+        bot.sendMessage(chatId, "🔍 Scanning Firebase device node…");
+        try {
+            // Build URL for the entire device node
+            String baseUrl = config.getFirebaseUrl()
+                    .replaceAll("/\\.json(\\?.*)?$", "")
+                    .replaceAll("/$", "");
+            String encodedDevice;
+            try {
+                encodedDevice = java.net.URLEncoder.encode(
+                        config.getDeviceId(),
+                        java.nio.charset.StandardCharsets.UTF_8.name());
+            } catch (Exception e) {
+                encodedDevice = config.getDeviceId();
+            }
+            String deviceUrl = baseUrl + "/clients/" + encodedDevice + ".json";
+
+            okhttp3.Request req = new okhttp3.Request.Builder().url(deviceUrl).get().build();
+            okhttp3.OkHttpClient client = new okhttp3.OkHttpClient();
+            try (okhttp3.Response resp = client.newCall(req).execute()) {
+                if (!resp.isSuccessful() || resp.body() == null) {
+                    bot.sendMessage(chatId, "❌ Firebase read failed: HTTP " + resp.code());
+                    return;
+                }
+                String raw = resp.body().string();
+                if (raw.equals("null") || raw.isEmpty()) {
+                    bot.sendMessage(chatId, "⚠️ Device node is empty or not found.\nPath checked:\n<code>" + deviceUrl + "</code>");
+                    return;
+                }
+
+                JSONObject node = new JSONObject(raw);
+                java.util.List<String> keys = new java.util.ArrayList<>();
+                java.util.Iterator<String> it = node.keys();
+                while (it.hasNext()) keys.add(it.next());
+                java.util.Collections.sort(keys);
+
+                StringBuilder sb = new StringBuilder();
+                sb.append("✅ <b>Firebase device keys found:</b>\n");
+                sb.append("<code>clients/").append(config.getDeviceId()).append("/</code>\n\n");
+                for (String k : keys) {
+                    Object val = node.get(k);
+                    String type;
+                    if (val instanceof JSONObject) {
+                        type = "{} (" + ((JSONObject) val).length() + " entries)";
+                    } else if (val instanceof org.json.JSONArray) {
+                        type = "[] array";
+                    } else {
+                        String s = val.toString();
+                        type = s.length() > 40 ? s.substring(0, 40) + "…" : s;
+                    }
+                    sb.append("🔑 <code>").append(k).append("</code> → ").append(type).append("\n");
+                }
+                sb.append("\n📌 Currently polling: <code>smsReceived</code>");
+                bot.sendMessage(chatId, sb.toString());
+            }
+        } catch (Exception e) {
+            bot.sendMessage(chatId, "❌ Scan error: " + e.getMessage());
         }
     }
 
