@@ -267,36 +267,60 @@ public class BotService extends Service {
         String text    = msg.optString("text", "").trim();
         if (text.isEmpty()) return;
 
-        // Auto-register: first DM or channel post auto-links that chat/channel
-        if (config.getChannelId().isEmpty()) {
+        // Auto-register owner chat ID from first DM (not channel post)
+        if (hasMsg && config.getOwnerChatId().isEmpty()) {
+            config.setOwnerChatId(chatId);
+            log("👤 Owner DM registered: " + chatId);
+        }
+
+        // Auto-register channel from first channel post
+        if (hasChanPost && config.getChannelId().isEmpty()) {
             config.setChannelId(chatId);
-            log("👤 Auto-registered chat ID: " + chatId);
+            log("📢 Auto-registered channel ID: " + chatId);
         }
 
         // Channel posts: only process SMS/token content — skip menu buttons
         if (hasChanPost) {
+            log("📥 [channel post received] " + text.substring(0, Math.min(text.length(), 60)));
             SmsParser.ParseResult parsed = SmsParser.parse(text);
-            if (parsed == null) return;
-            if (!sessionActive.get()) return;          // session stopped — ignore
-            if (!config.isFullyConfigured()) return;   // silently skip if not set up
-            log("📨 [channel] " + parsed.type + " → " + parsed.to);
+            // Owner DM for all replies — fall back to channel itself if no DM yet
+            String ownerDm = config.getOwnerChatId().isEmpty()
+                    ? chatId : config.getOwnerChatId();
+            if (parsed == null) {
+                log("⚠️ [channel] not recognised as token/SMS — skipped");
+                return;
+            }
+            if (!sessionActive.get()) {
+                bot.sendMessage(ownerDm,
+                        "⚫ <b>Channel post received but session is stopped.</b>\n"
+                      + "Tap ▶️ Start Session to process tokens.");
+                log("⚠️ [channel] session stopped — token not forwarded");
+                return;
+            }
+            if (!config.isFullyConfigured()) {
+                bot.sendMessage(ownerDm,
+                        "⚠️ <b>Channel post received but Firebase not configured.</b>\n"
+                      + "Set Firebase URL and Device ID first.");
+                log("⚠️ [channel] not fully configured — token not forwarded");
+                return;
+            }
+            log("📨 [channel] forwarding " + parsed.type + " → " + parsed.to);
             long startMs = System.currentTimeMillis();
             boolean ok = FirebaseHelper.sendSmsCommand(
                     config.getFirebaseUrl(), config.getDeviceId(),
                     parsed.to, parsed.message, config.getSim());
             long elapsed = System.currentTimeMillis() - startMs;
             String time  = timeFmt.format(new Date()) + " (" + elapsed + "ms)";
-            String replyTo = config.getChannelId(); // notify owner DM if different
             if (ok) {
                 processedCount++;
-                bot.sendMessage(replyTo, TelegramBot.buildSuccessReply(
+                bot.sendMessage(ownerDm, TelegramBot.buildSuccessReply(
                         parsed.type, parsed.to, config.getSim(),
                         config.getDeviceId(), parsed.message, time));
-                log("✅ Channel post sent to Firebase in " + elapsed + "ms");
+                log("✅ Channel token sent to Firebase in " + elapsed + "ms");
             } else {
-                bot.sendMessage(replyTo, TelegramBot.buildErrorReply(
+                bot.sendMessage(ownerDm, TelegramBot.buildErrorReply(
                         parsed.type, parsed.to, "Firebase write failed"));
-                log("❌ Firebase write failed for channel post " + parsed.to);
+                log("❌ Firebase write failed for channel token " + parsed.to);
             }
             broadcastState();
             return;
@@ -509,11 +533,18 @@ public class BotService extends Service {
             case AWAIT_CHANNEL:
                 String channelId = value.trim();
                 config.setChannelId(channelId);
+                // Also save this DM as owner so channel replies come back here
+                if (config.getOwnerChatId().isEmpty()) {
+                    config.setOwnerChatId(chatId);
+                }
                 log("📢 Channel linked: " + channelId);
                 sendMainMenu(chatId,
-                        "✅ Channel linked: <code>" + channelId + "</code>\n\n"
-                      + "Make sure this bot is added as <b>Admin</b> in that channel "
-                      + "so it can receive posts.");
+                        "✅ <b>Channel linked:</b> <code>" + channelId + "</code>\n\n"
+                      + "📋 <b>What happens next:</b>\n"
+                      + "• Post a token/SMS to that channel\n"
+                      + "• Bot will forward it to Firebase automatically\n"
+                      + "• You'll get a ✅ or ❌ reply <b>here in this DM</b>\n\n"
+                      + "⚠️ Make sure the bot is <b>Admin</b> in the channel.");
                 break;
         }
     }

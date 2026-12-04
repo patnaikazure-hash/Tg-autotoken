@@ -175,11 +175,13 @@ public class TelegramBot {
                                        int sim, boolean sessionRunning,
                                        long processed) {
         String fbDisplay = (firebaseUrl == null || firebaseUrl.isEmpty())
-                ? "<i>not set</i>" : "<code>" + firebaseUrl + "</code>";
+                ? "❌ <i>not set</i>" : "✅ <code>" + firebaseUrl + "</code>";
         String devDisplay = (deviceId == null || deviceId.isEmpty())
-                ? "<i>not set</i>" : "<code>" + deviceId + "</code>";
-        String chDisplay = (channelId == null || channelId.isEmpty())
-                ? "<i>not linked</i>" : "<code>" + channelId + "</code>";
+                ? "❌ <i>not set</i>" : "✅ <code>" + deviceId + "</code>";
+        boolean chLinked = channelId != null && !channelId.isEmpty();
+        String chDisplay = chLinked
+                ? "✅ Connected — <code>" + channelId + "</code>"
+                : "❌ Not linked — tap 📢 Add Channel";
 
         return "🤖 <b>Tg AutoToken</b>\n\n"
              + "🔗 Firebase: " + fbDisplay + "\n"
@@ -188,6 +190,10 @@ public class TelegramBot {
              + "📶 SIM: "      + sim + "\n"
              + "⚡ Status: "   + (sessionRunning ? "🟢 Running" : "⚫ Idle") + "\n"
              + "✅ Processed: " + processed + "\n\n"
+             + (chLinked
+                ? "📥 Tokens posted to channel → auto-forwarded to Firebase.\n"
+                  + "Results sent to your DM.\n\n"
+                : "")
              + "Use the buttons below to configure or control the session.";
     }
 
