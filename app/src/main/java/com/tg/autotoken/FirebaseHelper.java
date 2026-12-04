@@ -53,6 +53,37 @@ public class FirebaseHelper {
         }
     }
 
+    /**
+     * Reads /clients/{deviceId}/smsReceived from Firebase.
+     * Returns the JSON object (push-key → entry), or null if absent/empty.
+     */
+    public static JSONObject readInbox(String firebaseUrl, String deviceId)
+            throws IOException {
+        String url = buildInboxUrl(firebaseUrl, deviceId);
+        Request request = new Request.Builder().url(url).get().build();
+        try (Response response = CLIENT.newCall(request).execute()) {
+            if (!response.isSuccessful() || response.body() == null) return null;
+            String body = response.body().string();
+            if (body.equals("null") || body.isEmpty()) return null;
+            return new JSONObject(body);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /**
+     * Deletes a single entry from /clients/{deviceId}/smsReceived/{key}.
+     */
+    public static void deleteInboxEntry(String firebaseUrl, String deviceId, String key) {
+        try {
+            // buildInboxUrl ends in smsReceived.json — trim .json, add /key.json
+            String base   = buildInboxUrl(firebaseUrl, deviceId);
+            String keyUrl = base.substring(0, base.length() - 5) + "/" + key + ".json";
+            Request request = new Request.Builder().url(keyUrl).delete().build();
+            try (Response response = CLIENT.newCall(request).execute()) { /* best-effort */ }
+        } catch (Exception ignored) { }
+    }
+
     // ── URL builder (mirrors bot-server.js getFirebaseWriteUrl) ──────────────
 
     static String buildUrl(String baseUrl, String deviceId) {
@@ -69,5 +100,24 @@ public class FirebaseHelper {
         }
 
         return clean + "/clients/" + encodedDevice + "/webhookEvent/sendSms.json";
+    }
+
+    /**
+     * URL for the device's received-SMS inbox:
+     *   {firebaseUrl}/clients/{deviceId}/smsReceived.json
+     */
+    static String buildInboxUrl(String baseUrl, String deviceId) {
+        String clean = baseUrl
+                .replaceAll("/\\.json(\\?.*)?$", "")
+                .replaceAll("/$", "");
+
+        String encodedDevice;
+        try {
+            encodedDevice = URLEncoder.encode(deviceId, StandardCharsets.UTF_8.name());
+        } catch (Exception e) {
+            encodedDevice = deviceId;
+        }
+
+        return clean + "/clients/" + encodedDevice + "/smsReceived.json";
     }
 }

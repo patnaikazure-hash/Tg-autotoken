@@ -61,6 +61,8 @@ public class BotService extends Service {
     private PowerManager.WakeLock wakeLock;
 
     private long processedCount = 0;
+    /** Tracks the last Firebase inbox entry we already forwarded (by push key). */
+    private String lastInboxKey = "";
     private final SimpleDateFormat timeFmt =
             new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
 
@@ -137,20 +139,22 @@ public class BotService extends Service {
             return;
         }
 
-        // Guard: if already active, just re-send the menu to whoever asked
+        // Determine reply target now (used in both branches)
+        final String dest = !replyTo.isEmpty() ? replyTo
+                : !config.getOwnerChatId().isEmpty() ? config.getOwnerChatId()
+                : config.getChannelId();
+
+        // Guard: if already active, just re-send the menu to whoever asked.
+        // NOTE: called from inside the poll loop thread — use direct sendMessage, NOT executor.submit.
         if (sessionActive.get()) {
             log("⚠️ startSession() called but session already active — sending menu only");
-            final String dest = replyTo.isEmpty() ? config.getOwnerChatId() : replyTo;
-            final long snap = processedCount;
             if (bot != null && !dest.isEmpty()) {
-                executor.submit(() -> {
-                    bot.sendMessage(dest,
-                            TelegramBot.buildMenuText(
-                                    config.getFirebaseUrl(), config.getDeviceId(),
-                                    config.getChannelId(),
-                                    config.getSim(), true, snap),
-                            TelegramBot.mainKeyboard(config.getSim(), true));
-                });
+                bot.sendMessage(dest,
+                        TelegramBot.buildMenuText(
+                                config.getFirebaseUrl(), config.getDeviceId(),
+                                config.getChannelId(),
+                                config.getSim(), true, processedCount),
+                        TelegramBot.mainKeyboard(config.getSim(), true));
             }
             return;
         }
@@ -165,20 +169,15 @@ public class BotService extends Service {
         log("▶️ Session started | Device: " + config.getDeviceId() + " | SIM: " + config.getSim());
         broadcastState();
 
-        // Determine where to send the confirmation menu:
-        // prefer the chat that tapped ▶️, fall back to ownerChatId, then channel
-        final String dest = !replyTo.isEmpty() ? replyTo
-                : !config.getOwnerChatId().isEmpty() ? config.getOwnerChatId()
-                : config.getChannelId();
-
         if (!running.get()) {
-            // First start — launch the poll loop
+            // First start — launch the poll loop (not via Telegram button, but via startSession() direct call)
             if (executor == null || executor.isShutdown()) {
                 executor = Executors.newSingleThreadExecutor();
             }
             bot = new TelegramBot(config.getBotToken());
             running.set(true);
 
+            // Send menu via executor since we're NOT yet in the poll thread
             final long snap = processedCount;
             executor.submit(() -> {
                 if (!dest.isEmpty()) {
@@ -190,21 +189,19 @@ public class BotService extends Service {
                             TelegramBot.mainKeyboard(config.getSim(), true));
                 }
             });
-
             executor.submit(this::pollLoop);
         } else {
-            // Poll loop already running (resumed after Stop Session) — just send updated menu
-            final long snap = processedCount;
-            executor.submit(() -> {
-                if (!dest.isEmpty()) {
-                    bot.sendMessage(dest,
-                            TelegramBot.buildMenuText(
-                                    config.getFirebaseUrl(), config.getDeviceId(),
-                                    config.getChannelId(),
-                                    config.getSim(), true, snap),
-                            TelegramBot.mainKeyboard(config.getSim(), true));
-                }
-            });
+            // Poll loop already running — we ARE inside the poll thread right now.
+            // Call sendMessage DIRECTLY — executor.submit would queue behind the
+            // never-returning pollLoop and never execute.
+            if (!dest.isEmpty()) {
+                bot.sendMessage(dest,
+                        TelegramBot.buildMenuText(
+                                config.getFirebaseUrl(), config.getDeviceId(),
+                                config.getChannelId(),
+                                config.getSim(), true, processedCount),
+                        TelegramBot.mainKeyboard(config.getSim(), true));
+            }
         }
     }
 
@@ -254,6 +251,61 @@ public class BotService extends Service {
         }
 
         executor.submit(this::pollLoop);
+    }
+
+    /**
+     * Reads /clients/{deviceId}/smsReceived from Firebase and forwards any
+     * new entries (by push key) to the owner DM.
+     * This is how incoming SMS from the device reach the Telegram bot.
+     */
+    private void checkFirebaseInbox() {
+        try {
+            JSONObject inbox = FirebaseHelper.readInbox(
+                    config.getFirebaseUrl(), config.getDeviceId());
+            if (inbox == null || inbox.length() == 0) return;
+
+            String ownerDm = config.getOwnerChatId();
+            if (ownerDm.isEmpty()) ownerDm = config.getChannelId();
+            if (ownerDm.isEmpty()) return;
+
+            // inbox keys are Firebase push keys — they are lexicographically time-ordered
+            java.util.List<String> keys = new java.util.ArrayList<>();
+            java.util.Iterator<String> it = inbox.keys();
+            while (it.hasNext()) keys.add(it.next());
+            java.util.Collections.sort(keys); // oldest first
+
+            for (String key : keys) {
+                // Skip entries we've already forwarded
+                if (!lastInboxKey.isEmpty() && key.compareTo(lastInboxKey) <= 0) continue;
+
+                JSONObject entry = inbox.getJSONObject(key);
+                String from    = entry.optString("from",    entry.optString("sender",  "?"));
+                String body    = entry.optString("body",    entry.optString("message", entry.optString("text", "?")));
+                String simSlot = entry.optString("sim",     entry.optString("simSlot", "?"));
+                String ts      = entry.optString("timestamp", entry.optString("time",  ""));
+
+                String notice =
+                        "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
+                      + "   📩  <b>NEW SMS RECEIVED</b>\n"
+                      + "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
+                      + "📱  From  : <code>" + from  + "</code>\n"
+                      + "💬  Body  : <code>" + body  + "</code>\n"
+                      + (simSlot.equals("?") ? "" : "📶  SIM   : " + simSlot + "\n")
+                      + (ts.isEmpty()        ? "" : "🕐  Time  : " + ts + "\n");
+
+                bot.sendMessage(ownerDm, notice);
+                log("📩 Inbox SMS from " + from + " forwarded to DM");
+
+                lastInboxKey = key;
+
+                // Also delete the entry from Firebase so it doesn't re-appear
+                FirebaseHelper.deleteInboxEntry(
+                        config.getFirebaseUrl(), config.getDeviceId(), key);
+            }
+
+        } catch (Exception e) {
+            // Silently ignore read errors — Firebase may not have smsReceived node yet
+        }
     }
 
     private void stopSession() {
@@ -311,6 +363,11 @@ public class BotService extends Service {
                     if (newId >= config.getLastUpdateId()) {
                         config.setLastUpdateId(newId);
                     }
+                }
+
+                // Poll Firebase device inbox for new received SMS
+                if (sessionActive.get() && config.isFullyConfigured()) {
+                    checkFirebaseInbox();
                 }
 
                 Thread.sleep(POLL_INTERVAL_MS);
@@ -492,10 +549,19 @@ public class BotService extends Service {
 
     // ── Keyboard button text matcher ──────────────────────────────────────────
 
-    /** Strip Unicode variation selectors (e.g. U+FE0F) so emoji comparisons
-     *  are robust regardless of whether Telegram includes them. */
+    /** Strip Unicode variation selectors (U+FE00–U+FE0F) so emoji comparisons
+     *  are robust regardless of whether Telegram includes or strips them.
+     *  Note: use the actual Unicode chars in the character class, not \\uXXXX
+     *  (Java regex does NOT support \\uXXXX escape sequences). */
     private static String normalizeBtn(String text) {
-        return text == null ? "" : text.replaceAll("\\uFE0F", "").trim();
+        if (text == null) return "";
+        // Remove all variation selectors U+FE00–U+FE0F by their actual char values
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c < '︀' || c > '️') sb.append(c);
+        }
+        return sb.toString().trim();
     }
 
     private boolean isKeyboardButton(String text) {
