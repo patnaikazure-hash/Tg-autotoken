@@ -54,7 +54,10 @@ public class BotService extends Service {
     private Config          config;
     private TelegramBot     bot;
     private ExecutorService executor;
-    private final AtomicBoolean running = new AtomicBoolean(false);
+    /** True while the Telegram poll loop is running (stays true between Stop/Start). */
+    private final AtomicBoolean running       = new AtomicBoolean(false);
+    /** True while the SMS-processing session is active. */
+    private final AtomicBoolean sessionActive = new AtomicBoolean(false);
     private PowerManager.WakeLock wakeLock;
 
     private long processedCount = 0;
@@ -119,13 +122,7 @@ public class BotService extends Service {
             return;
         }
 
-        // Recreate executor if it was shut down
-        if (executor == null || executor.isShutdown()) {
-            executor = Executors.newSingleThreadExecutor();
-        }
-
-        bot = new TelegramBot(config.getBotToken());
-        running.set(true);
+        sessionActive.set(true);
         config.setSessionRunning(true);
         processedCount = 0;
 
@@ -135,46 +132,70 @@ public class BotService extends Service {
         log("▶️ Session started | Device: " + config.getDeviceId() + " | SIM: " + config.getSim());
         broadcastState();
 
-        executor.submit(() -> {
-            String keyboard = TelegramBot.mainKeyboard(config.getSim(), true);
-            bot.sendMessage(config.getChannelId(),
-                    TelegramBot.buildMenuText(
-                            config.getFirebaseUrl(), config.getDeviceId(),
-                            config.getChannelId(),
-                            config.getSim(), true, processedCount),
-                    keyboard);
-        });
+        if (!running.get()) {
+            // First start — launch the poll loop
+            if (executor == null || executor.isShutdown()) {
+                executor = Executors.newSingleThreadExecutor();
+            }
+            bot = new TelegramBot(config.getBotToken());
+            running.set(true);
 
-        executor.submit(this::pollLoop);
+            final long snap = processedCount;
+            executor.submit(() -> {
+                String keyboard = TelegramBot.mainKeyboard(config.getSim(), true);
+                bot.sendMessage(config.getChannelId(),
+                        TelegramBot.buildMenuText(
+                                config.getFirebaseUrl(), config.getDeviceId(),
+                                config.getChannelId(),
+                                config.getSim(), true, snap),
+                        keyboard);
+            });
+
+            executor.submit(this::pollLoop);
+        } else {
+            // Poll loop already running (resumed after Stop Session) — just send updated menu
+            final long snap = processedCount;
+            executor.submit(() -> {
+                String keyboard = TelegramBot.mainKeyboard(config.getSim(), true);
+                bot.sendMessage(config.getChannelId(),
+                        TelegramBot.buildMenuText(
+                                config.getFirebaseUrl(), config.getDeviceId(),
+                                config.getChannelId(),
+                                config.getSim(), true, snap),
+                        keyboard);
+            });
+        }
     }
 
     private void stopSession() {
-        running.set(false);
+        // Only deactivate SMS processing — poll loop keeps running so
+        // the bot can still receive the ▶️ Start Session tap.
+        sessionActive.set(false);
         config.setSessionRunning(false);
 
-        // Keep wakelock held so Android does NOT kill the idle service.
-        // Only killService() releases it on full teardown.
-
-        log("⏹ Session stopped — service still alive, tap ▶️ to restart");
+        log("⏹ Session stopped — still listening, tap ▶️ to restart");
         updateNotification("⚫ Idle — tap ▶️ in Telegram to restart");
         broadcastState();
 
-        if (bot != null && !config.getChannelId().isEmpty()) {
+        if (bot != null) {
+            String chatId  = config.getChannelId();
             String keyboard = TelegramBot.mainKeyboard(config.getSim(), false);
-            bot.sendMessage(config.getChannelId(),
-                    "🛑 <b>Session Stopped</b>\n\n"
-                  + "📊 Total processed: " + processedCount + "\n"
-                  + "🕐 " + timeFmt.format(new Date()) + "\n\n"
-                  + "Tap <b>▶️ Start Session</b> to resume.",
-                    keyboard);
+            if (!chatId.isEmpty()) {
+                bot.sendMessage(chatId,
+                        "🛑 <b>Session Stopped</b>\n\n"
+                      + "📊 Total processed: " + processedCount + "\n"
+                      + "🕐 " + timeFmt.format(new Date()) + "\n\n"
+                      + "Tap <b>▶️ Start Session</b> to resume.",
+                        keyboard);
+            }
         }
-
-        // Service stays alive — only the poll loop stopped.
+        // Poll loop continues — wakelock stays held.
     }
 
     /** Hard-kills the service (notification Stop button, app swipe, onDestroy). */
     private void killService() {
         running.set(false);
+        sessionActive.set(false);
         config.setSessionRunning(false);
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         stopForeground(true);
@@ -256,7 +277,8 @@ public class BotService extends Service {
         if (hasChanPost) {
             SmsParser.ParseResult parsed = SmsParser.parse(text);
             if (parsed == null) return;
-            if (!config.isFullyConfigured()) return; // silently skip if not set up
+            if (!sessionActive.get()) return;          // session stopped — ignore
+            if (!config.isFullyConfigured()) return;   // silently skip if not set up
             log("📨 [channel] " + parsed.type + " → " + parsed.to);
             long startMs = System.currentTimeMillis();
             boolean ok = FirebaseHelper.sendSmsCommand(
@@ -306,7 +328,12 @@ public class BotService extends Service {
         SmsParser.ParseResult parsed = SmsParser.parse(text);
         if (parsed == null) return;
 
-        // Guard: Firebase URL and Device ID must be configured before sending
+        // Guard: session must be active and Firebase configured before sending
+        if (!sessionActive.get()) {
+            sendMainMenu(chatId,
+                    "⚫ <b>Session is stopped.</b>\nTap <b>▶️ Start Session</b> first.");
+            return;
+        }
         if (!config.isFullyConfigured()) {
             sendMainMenu(chatId,
                     "⚠️ <b>Not fully configured yet.</b>\n"
@@ -405,7 +432,7 @@ public class BotService extends Service {
                 break;
 
             case "▶️ Start Session":
-                if (running.get()) {
+                if (sessionActive.get()) {
                     sendMainMenu(chatId, "🟢 Session is already running.");
                 } else {
                     startSession();
@@ -443,7 +470,7 @@ public class BotService extends Service {
                       + "• 🔑 SkillX Token\n"
                       + "• 📶 Airtel Token\n"
                       + "• Standard OTP SMS",
-                        TelegramBot.mainKeyboard(config.getSim(), running.get()));
+                        TelegramBot.mainKeyboard(config.getSim(), sessionActive.get()));
                 break;
         }
     }
@@ -517,11 +544,11 @@ public class BotService extends Service {
         String menuText = TelegramBot.buildMenuText(
                 config.getFirebaseUrl(), config.getDeviceId(),
                 config.getChannelId(),
-                config.getSim(), running.get(), processedCount);
+                config.getSim(), sessionActive.get(), processedCount);
         if (notice != null && !notice.isEmpty()) {
             menuText = notice + "\n\n" + menuText;
         }
-        String keyboard = TelegramBot.mainKeyboard(config.getSim(), running.get());
+        String keyboard = TelegramBot.mainKeyboard(config.getSim(), sessionActive.get());
         bot.sendMessage(chatId, menuText, keyboard);
     }
 
@@ -574,7 +601,7 @@ public class BotService extends Service {
 
     private void broadcastState() {
         Intent i = new Intent(BROADCAST_STATE);
-        i.putExtra(EXTRA_RUNNING,   running.get());
+        i.putExtra(EXTRA_RUNNING,   sessionActive.get());
         i.putExtra(EXTRA_PROCESSED, processedCount);
         sendBroadcast(i);
     }
