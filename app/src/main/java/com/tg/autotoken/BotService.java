@@ -8,9 +8,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
-import android.os.Handler;
 import android.os.IBinder;
-import android.os.Looper;
 import android.os.PowerManager;
 
 import androidx.core.app.NotificationCompat;
@@ -20,7 +18,9 @@ import org.json.JSONObject;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -32,19 +32,23 @@ public class BotService extends Service {
     public static final String ACTION_STOP    = "com.tg.autotoken.STOP";
     public static final String ACTION_STATUS  = "com.tg.autotoken.STATUS";
 
-    // ── Broadcast back to MainActivity ────────────────────────────────────────
-    public static final String BROADCAST_LOG  = "com.tg.autotoken.LOG";
-    public static final String EXTRA_LOG_MSG  = "log_msg";
+    // ── Broadcasts to MainActivity ────────────────────────────────────────────
+    public static final String BROADCAST_LOG   = "com.tg.autotoken.LOG";
+    public static final String EXTRA_LOG_MSG   = "log_msg";
     public static final String BROADCAST_STATE = "com.tg.autotoken.STATE";
-    public static final String EXTRA_RUNNING  = "running";
+    public static final String EXTRA_RUNNING   = "running";
     public static final String EXTRA_PROCESSED = "processed";
 
     // ── Notification ──────────────────────────────────────────────────────────
-    private static final String CHANNEL_ID   = "bot_service_channel";
-    private static final int    NOTIF_ID     = 1001;
+    private static final String CHANNEL_ID = "bot_service_channel";
+    private static final int    NOTIF_ID   = 1001;
 
     // ── Poll interval ─────────────────────────────────────────────────────────
     private static final long POLL_INTERVAL_MS = 200L;
+
+    // ── Awaiting-input state keys ─────────────────────────────────────────────
+    private static final String AWAIT_FIREBASE = "firebase";
+    private static final String AWAIT_DEVICE   = "device";
 
     private Config          config;
     private TelegramBot     bot;
@@ -55,6 +59,12 @@ public class BotService extends Service {
     private long processedCount = 0;
     private final SimpleDateFormat timeFmt =
             new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
+
+    /**
+     * Per-chat awaiting state: chatId → what we are waiting for ("firebase" / "device").
+     * Null / absent means normal operation.
+     */
+    private final Map<String, String> awaitingInput = new HashMap<>();
 
     // ─────────────────────────────────────────────────────────────────────────
     @Override
@@ -78,7 +88,6 @@ public class BotService extends Service {
             stopSession();
             return START_NOT_STICKY;
         }
-
         if (ACTION_STATUS.equals(action)) {
             broadcastState();
             return START_STICKY;
@@ -88,7 +97,6 @@ public class BotService extends Service {
         if (!running.get()) {
             startSession();
         }
-
         return START_STICKY;
     }
 
@@ -105,7 +113,7 @@ public class BotService extends Service {
 
     private void startSession() {
         if (!config.isValid()) {
-            log("❌ Config incomplete — fill all fields");
+            log("❌ Config incomplete — set Firebase URL and Device ID via the bot");
             stopSelf();
             return;
         }
@@ -121,14 +129,12 @@ public class BotService extends Service {
         log("▶️ Session started | Device: " + config.getDeviceId() + " | SIM: " + config.getSim());
         broadcastState();
 
-        // Send startup message to Telegram
         executor.submit(() -> {
-            String keyboard = TelegramBot.sessionKeyboard(true);
+            String keyboard = TelegramBot.mainKeyboard(config.getSim(), true);
             bot.sendMessage(config.getChannelId(),
-                    "🤖 <b>Tg AutoToken Bot Started</b>\n\n"
-                  + "📲 Device: <code>" + config.getDeviceId() + "</code>\n"
-                  + "📶 SIM: " + config.getSim() + "\n"
-                  + "🕐 " + timeFmt.format(new Date()),
+                    TelegramBot.buildMenuText(
+                            config.getFirebaseUrl(), config.getDeviceId(),
+                            config.getSim(), true, processedCount),
                     keyboard);
         });
 
@@ -139,15 +145,14 @@ public class BotService extends Service {
         running.set(false);
         config.setSessionRunning(false);
 
-        if (wakeLock.isHeld()) wakeLock.release();
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
 
         log("⏹ Session stopped");
         updateNotification("⚫ Idle");
         broadcastState();
 
-        // Notify Telegram
         if (bot != null) {
-            String keyboard = TelegramBot.sessionKeyboard(false);
+            String keyboard = TelegramBot.mainKeyboard(config.getSim(), false);
             bot.sendMessage(config.getChannelId(),
                     "🛑 <b>Session Stopped</b>\n\n"
                   + "📊 Total processed: " + processedCount + "\n"
@@ -162,12 +167,12 @@ public class BotService extends Service {
     // ── Polling loop ──────────────────────────────────────────────────────────
 
     private void pollLoop() {
-        log("🔄 Poll loop started (interval: 200ms)");
+        log("🔄 Poll loop started (200 ms)");
 
         while (running.get()) {
             try {
-                long offset = config.getLastUpdateId() + 1;
-                JSONArray updates = bot.getUpdates(offset, 0); // short-poll
+                long offset  = config.getLastUpdateId() + 1;
+                JSONArray updates = bot.getUpdates(offset, 0);
 
                 for (int i = 0; i < updates.length(); i++) {
                     if (!running.get()) break;
@@ -197,79 +202,157 @@ public class BotService extends Service {
 
     private void handleUpdate(JSONObject update) throws Exception {
 
-        // ── Callback query (inline keyboard button press) ─────────────────────
+        // ── Callback query (button press) ─────────────────────────────────────
         if (update.has("callback_query")) {
             JSONObject cq   = update.getJSONObject("callback_query");
             String cbId     = cq.getString("id");
             String data     = cq.optString("callback_data", "");
-            String chatId   = cq.getJSONObject("from").optString("id", config.getChannelId());
+            JSONObject from = cq.has("message")
+                    ? cq.getJSONObject("message").getJSONObject("chat")
+                    : cq.getJSONObject("from");
+            String chatId   = String.valueOf(from.getLong("id"));
 
             bot.answerCallback(cbId, null);
-
-            switch (data) {
-                case "cmd_start":
-                    // already running — tell them so
-                    bot.sendMessage(chatId, "✅ Session is already running.",
-                            TelegramBot.sessionKeyboard(true));
-                    break;
-                case "cmd_stop":
-                    bot.sendMessage(chatId, "⏹ Stopping session…");
-                    stopSession();
-                    break;
-                case "cmd_status":
-                    sendStatusMessage(chatId);
-                    break;
-            }
+            handleCallback(chatId, data);
             return;
         }
 
         // ── Regular message ───────────────────────────────────────────────────
         if (!update.has("message")) return;
-        JSONObject msg   = update.getJSONObject("message");
-        String chatId    = String.valueOf(msg.getJSONObject("chat").getLong("id"));
-        String text      = msg.optString("text", "").trim();
-
+        JSONObject msg = update.getJSONObject("message");
+        String chatId  = String.valueOf(msg.getJSONObject("chat").getLong("id"));
+        String text    = msg.optString("text", "").trim();
         if (text.isEmpty()) return;
 
-        // Commands
+        // Commands override everything (including awaiting state)
         if (text.startsWith("/")) {
+            awaitingInput.remove(chatId);
             handleCommand(chatId, text);
             return;
         }
 
-        // Try to parse as an SMS/token format
+        // ── Check if we are waiting for config input from this chat ───────────
+        String awaiting = awaitingInput.get(chatId);
+        if (awaiting != null) {
+            awaitingInput.remove(chatId);
+            handleConfigInput(chatId, awaiting, text);
+            return;
+        }
+
+        // ── Try to parse as SMS/token format ──────────────────────────────────
         SmsParser.ParseResult parsed = SmsParser.parse(text);
-        if (parsed == null) return; // not a recognised format, ignore silently
+        if (parsed == null) return;
+
+        // Guard: Firebase URL and Device ID must be configured before sending
+        if (!config.isFullyConfigured()) {
+            sendMainMenu(chatId,
+                    "⚠️ <b>Not fully configured yet.</b>\n"
+                  + "Please set Firebase URL and Device ID using the buttons below.");
+            return;
+        }
 
         log("📨 " + parsed.type + " → " + parsed.to);
 
         long startMs = System.currentTimeMillis();
-
         boolean ok = FirebaseHelper.sendSmsCommand(
                 config.getFirebaseUrl(),
                 config.getDeviceId(),
                 parsed.to,
                 parsed.message,
                 config.getSim());
-
         long elapsed = System.currentTimeMillis() - startMs;
         String time  = timeFmt.format(new Date()) + " (" + elapsed + "ms)";
 
         if (ok) {
             processedCount++;
-            String reply = TelegramBot.buildSuccessReply(
+            bot.sendMessage(chatId, TelegramBot.buildSuccessReply(
                     parsed.type, parsed.to, config.getSim(),
-                    config.getDeviceId(), parsed.message, time);
-            bot.sendMessage(chatId, reply);
+                    config.getDeviceId(), parsed.message, time));
             log("✅ Sent to Firebase in " + elapsed + "ms");
         } else {
-            String reply = TelegramBot.buildErrorReply(
-                    parsed.type, parsed.to, "Firebase write failed");
-            bot.sendMessage(chatId, reply);
+            bot.sendMessage(chatId, TelegramBot.buildErrorReply(
+                    parsed.type, parsed.to, "Firebase write failed"));
             log("❌ Firebase write failed for " + parsed.to);
         }
 
         broadcastState();
+    }
+
+    // ── Callback handler ──────────────────────────────────────────────────────
+
+    private void handleCallback(String chatId, String data) {
+        switch (data) {
+
+            case "cfg_firebase":
+                // Enter waiting state — next plain message from this chat = Firebase URL
+                awaitingInput.put(chatId, AWAIT_FIREBASE);
+                bot.sendMessage(chatId,
+                        "🔗 <b>Set Firebase URL</b>\n\n"
+                      + "Send me the Firebase Realtime Database URL.\n"
+                      + "Example:\n"
+                      + "<code>https://your-project-default-rtdb.firebaseio.com</code>");
+                break;
+
+            case "cfg_device":
+                // Enter waiting state — next plain message = Device ID
+                awaitingInput.put(chatId, AWAIT_DEVICE);
+                bot.sendMessage(chatId,
+                        "📲 <b>Set Device ID</b>\n\n"
+                      + "Send me the Device ID registered in your Firebase.\n"
+                      + "Example: <code>device_abc123</code>");
+                break;
+
+            case "cfg_sim1":
+                config.setSim(1);
+                log("📶 SIM set to 1");
+                sendMainMenu(chatId, "✅ SIM 1 selected.");
+                break;
+
+            case "cfg_sim2":
+                config.setSim(2);
+                log("📶 SIM set to 2");
+                sendMainMenu(chatId, "✅ SIM 2 selected.");
+                break;
+
+            case "cmd_start":
+                if (running.get()) {
+                    sendMainMenu(chatId, "🟢 Session is already running.");
+                } else {
+                    startSession();
+                }
+                break;
+
+            case "cmd_stop":
+                bot.sendMessage(chatId, "⏹ Stopping session…");
+                stopSession();
+                break;
+
+            case "cmd_status":
+                sendMainMenu(chatId, null);
+                break;
+        }
+    }
+
+    // ── Config input handler (runs after user sends value following a prompt) ─
+
+    private void handleConfigInput(String chatId, String field, String value) {
+        switch (field) {
+            case AWAIT_FIREBASE:
+                // Strip trailing slash / .json if pasted by mistake
+                String fbUrl = value.trim();
+                if (fbUrl.endsWith(".json")) fbUrl = fbUrl.substring(0, fbUrl.lastIndexOf('/'));
+                if (fbUrl.endsWith("/"))     fbUrl = fbUrl.substring(0, fbUrl.length() - 1);
+                config.setFirebaseUrl(fbUrl);
+                log("🔗 Firebase URL saved");
+                sendMainMenu(chatId, "✅ Firebase URL saved:\n<code>" + fbUrl + "</code>");
+                break;
+
+            case AWAIT_DEVICE:
+                config.setDeviceId(value.trim());
+                log("📲 Device ID saved: " + value.trim());
+                sendMainMenu(chatId, "✅ Device ID saved: <code>" + value.trim() + "</code>");
+                break;
+        }
     }
 
     // ── Command handler ───────────────────────────────────────────────────────
@@ -278,35 +361,31 @@ public class BotService extends Service {
         switch (cmd.toLowerCase().split("\\s+")[0]) {
             case "/start":
             case "/ping":
-                bot.sendMessage(chatId,
-                        "🤖 <b>Tg AutoToken</b> is live!\n\n"
-                      + "📲 Device: <code>" + config.getDeviceId() + "</code>\n"
-                      + "📶 SIM: " + config.getSim() + "\n"
-                      + "✅ Processed: " + processedCount,
-                        TelegramBot.sessionKeyboard(true));
+            case "/menu":
+                sendMainMenu(chatId, null);
                 break;
             case "/status":
-                sendStatusMessage(chatId);
+                sendMainMenu(chatId, null);
                 break;
             case "/stop":
                 bot.sendMessage(chatId, "⏹ Stopping session…");
                 stopSession();
                 break;
             default:
-                // ignore unknown commands
                 break;
         }
     }
 
-    private void sendStatusMessage(String chatId) {
-        bot.sendMessage(chatId,
-                "📊 <b>Session Status</b>\n\n"
-              + "🟢 Running\n"
-              + "📲 Device: <code>" + config.getDeviceId() + "</code>\n"
-              + "📶 SIM: " + config.getSim() + "\n"
-              + "✅ Processed: " + processedCount + "\n"
-              + "🕐 " + timeFmt.format(new Date()),
-                TelegramBot.sessionKeyboard(true));
+    /** Sends the main menu card, optionally prepending a one-line notice. */
+    private void sendMainMenu(String chatId, String notice) {
+        String menuText = TelegramBot.buildMenuText(
+                config.getFirebaseUrl(), config.getDeviceId(),
+                config.getSim(), running.get(), processedCount);
+        if (notice != null && !notice.isEmpty()) {
+            menuText = notice + "\n\n" + menuText;
+        }
+        String keyboard = TelegramBot.mainKeyboard(config.getSim(), running.get());
+        bot.sendMessage(chatId, menuText, keyboard);
     }
 
     // ── Notifications ─────────────────────────────────────────────────────────
@@ -314,9 +393,7 @@ public class BotService extends Service {
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel ch = new NotificationChannel(
-                    CHANNEL_ID,
-                    "Bot Service",
-                    NotificationManager.IMPORTANCE_LOW);
+                    CHANNEL_ID, "Bot Service", NotificationManager.IMPORTANCE_LOW);
             ch.setDescription("Tg AutoToken polling service");
             NotificationManager nm = getSystemService(NotificationManager.class);
             if (nm != null) nm.createNotificationChannel(ch);

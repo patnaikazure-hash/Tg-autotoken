@@ -9,8 +9,6 @@ import android.os.Bundle;
 import android.text.method.ScrollingMovementMethod;
 import android.view.View;
 import android.widget.Button;
-import android.widget.LinearLayout;
-import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -24,16 +22,12 @@ public class MainActivity extends AppCompatActivity {
     private Config config;
 
     // ── UI views ──────────────────────────────────────────────────────────────
-    private TextInputEditText etBotToken, etChannelId, etFirebaseUrl, etDeviceId;
-    private RadioGroup        rgSim;
+    private TextInputEditText etBotToken, etChannelId;
     private Button            btnStart, btnStop, btnClearLog;
-    private TextView          tvStatus, tvLog, tvSessionDevice, tvSessionSim,
-                               tvSessionSpeed, tvSessionProcessed;
-    private LinearLayout      llSessionInfo;
+    private TextView          tvStatus, tvLog, tvHint;
     private ScrollView        svLog;
 
     // ── State ─────────────────────────────────────────────────────────────────
-    private boolean sessionRunning = false;
     private final StringBuilder logBuffer = new StringBuilder();
 
     // ── BroadcastReceiver ─────────────────────────────────────────────────────
@@ -41,18 +35,17 @@ public class MainActivity extends AppCompatActivity {
         @Override
         public void onReceive(Context context, Intent intent) {
             if (intent == null) return;
-            switch (intent.getAction() == null ? "" : intent.getAction()) {
+            String action = intent.getAction();
+            if (action == null) return;
 
-                case BotService.BROADCAST_LOG:
-                    String msg = intent.getStringExtra(BotService.EXTRA_LOG_MSG);
-                    if (msg != null) appendLog(msg);
-                    break;
+            if (action.equals(BotService.BROADCAST_LOG)) {
+                String msg = intent.getStringExtra(BotService.EXTRA_LOG_MSG);
+                if (msg != null) appendLog(msg);
 
-                case BotService.BROADCAST_STATE:
-                    boolean running   = intent.getBooleanExtra(BotService.EXTRA_RUNNING, false);
-                    long    processed = intent.getLongExtra(BotService.EXTRA_PROCESSED, 0);
-                    updateSessionState(running, processed);
-                    break;
+            } else if (action.equals(BotService.BROADCAST_STATE)) {
+                boolean running   = intent.getBooleanExtra(BotService.EXTRA_RUNNING, false);
+                long    processed = intent.getLongExtra(BotService.EXTRA_PROCESSED, 0);
+                updateSessionState(running, processed);
             }
         }
     };
@@ -82,9 +75,7 @@ public class MainActivity extends AppCompatActivity {
             registerReceiver(receiver, filter);
         }
 
-        // Sync state with running service
-        boolean wasRunning = config.isSessionRunning();
-        updateSessionState(wasRunning, 0);
+        updateSessionState(config.isSessionRunning(), 0);
     }
 
     @Override
@@ -96,22 +87,15 @@ public class MainActivity extends AppCompatActivity {
     // ── View binding ──────────────────────────────────────────────────────────
 
     private void bindViews() {
-        etBotToken     = findViewById(R.id.et_bot_token);
-        etChannelId    = findViewById(R.id.et_channel_id);
-        etFirebaseUrl  = findViewById(R.id.et_firebase_url);
-        etDeviceId     = findViewById(R.id.et_device_id);
-        rgSim          = findViewById(R.id.rg_sim);
-        btnStart       = findViewById(R.id.btn_start);
-        btnStop        = findViewById(R.id.btn_stop);
-        btnClearLog    = findViewById(R.id.btn_clear_log);
-        tvStatus       = findViewById(R.id.tv_status);
-        tvLog          = findViewById(R.id.tv_log);
-        svLog          = findViewById(R.id.sv_log);
-        llSessionInfo  = findViewById(R.id.ll_session_info);
-        tvSessionDevice    = findViewById(R.id.tv_session_device);
-        tvSessionSim       = findViewById(R.id.tv_session_sim);
-        tvSessionSpeed     = findViewById(R.id.tv_session_speed);
-        tvSessionProcessed = findViewById(R.id.tv_session_processed);
+        etBotToken  = findViewById(R.id.et_bot_token);
+        etChannelId = findViewById(R.id.et_channel_id);
+        btnStart    = findViewById(R.id.btn_start);
+        btnStop     = findViewById(R.id.btn_stop);
+        btnClearLog = findViewById(R.id.btn_clear_log);
+        tvStatus    = findViewById(R.id.tv_status);
+        tvLog       = findViewById(R.id.tv_log);
+        tvHint      = findViewById(R.id.tv_hint);
+        svLog       = findViewById(R.id.sv_log);
 
         tvLog.setMovementMethod(new ScrollingMovementMethod());
     }
@@ -119,17 +103,11 @@ public class MainActivity extends AppCompatActivity {
     // ── Restore saved config ──────────────────────────────────────────────────
 
     private void restoreFields() {
-        setText(etBotToken,    config.getBotToken());
-        setText(etChannelId,   config.getChannelId());
-        setText(etFirebaseUrl, config.getFirebaseUrl());
-        setText(etDeviceId,    config.getDeviceId());
-
-        int sim = config.getSim();
-        if (sim == 2) rgSim.check(R.id.rb_sim2);
-        else          rgSim.check(R.id.rb_sim1);
+        setFieldText(etBotToken,  config.getBotToken());
+        setFieldText(etChannelId, config.getChannelId());
     }
 
-    private void setText(TextInputEditText v, String s) {
+    private void setFieldText(TextInputEditText v, String s) {
         if (s != null && !s.isEmpty()) v.setText(s);
     }
 
@@ -138,7 +116,6 @@ public class MainActivity extends AppCompatActivity {
     private void setupListeners() {
         btnStart.setOnClickListener(v -> startSession());
         btnStop.setOnClickListener(v  -> stopSession());
-
         btnClearLog.setOnClickListener(v -> {
             logBuffer.setLength(0);
             tvLog.setText("");
@@ -148,7 +125,14 @@ public class MainActivity extends AppCompatActivity {
     // ── Start / stop ──────────────────────────────────────────────────────────
 
     private void startSession() {
-        if (!saveFields()) return;
+        String token     = getFieldText(etBotToken);
+        String channelId = getFieldText(etChannelId);
+
+        if (token.isEmpty())     { toast("Bot Token is required");  return; }
+        if (channelId.isEmpty()) { toast("Channel ID is required"); return; }
+
+        config.setBotToken(token);
+        config.setChannelId(channelId);
 
         Intent serviceIntent = new Intent(this, BotService.class);
         serviceIntent.setAction(BotService.ACTION_START);
@@ -166,29 +150,7 @@ public class MainActivity extends AppCompatActivity {
         startService(serviceIntent);
     }
 
-    /** Validates and persists fields. Returns false if validation fails. */
-    private boolean saveFields() {
-        String token     = getText(etBotToken);
-        String channelId = getText(etChannelId);
-        String firebase  = getText(etFirebaseUrl);
-        String deviceId  = getText(etDeviceId);
-        int    sim       = (rgSim.getCheckedRadioButtonId() == R.id.rb_sim2) ? 2 : 1;
-
-        if (token.isEmpty())     { toast("Bot Token is required");     return false; }
-        if (channelId.isEmpty()) { toast("Channel ID is required");    return false; }
-        if (firebase.isEmpty())  { toast("Firebase URL is required");  return false; }
-        if (deviceId.isEmpty())  { toast("Device ID is required");     return false; }
-
-        config.setBotToken(token);
-        config.setChannelId(channelId);
-        config.setFirebaseUrl(firebase);
-        config.setDeviceId(deviceId);
-        config.setSim(sim);
-
-        return true;
-    }
-
-    private String getText(TextInputEditText v) {
+    private String getFieldText(TextInputEditText v) {
         CharSequence cs = v.getText();
         return cs == null ? "" : cs.toString().trim();
     }
@@ -196,26 +158,20 @@ public class MainActivity extends AppCompatActivity {
     // ── State updates ─────────────────────────────────────────────────────────
 
     private void updateSessionState(boolean running, long processed) {
-        sessionRunning = running;
-
         if (running) {
             tvStatus.setText("🟢  Session Running");
             tvStatus.setTextColor(getColor(R.color.accent_green));
             btnStart.setEnabled(false);
             btnStop.setEnabled(true);
-
-            llSessionInfo.setVisibility(View.VISIBLE);
-            tvSessionDevice.setText("📲 Device: " + config.getDeviceId());
-            tvSessionSim.setText("📶 SIM: " + config.getSim());
-            tvSessionSpeed.setText("⚡ Poll: 200ms");
-            tvSessionProcessed.setText("✅ Processed: " + processed);
-
+            tvHint.setVisibility(View.VISIBLE);
+            tvHint.setText("✅ " + processed + " processed  •  Send /start in Telegram to manage");
         } else {
             tvStatus.setText("⚫  Idle");
             tvStatus.setTextColor(getColor(R.color.text_secondary));
             btnStart.setEnabled(true);
             btnStop.setEnabled(false);
-            llSessionInfo.setVisibility(View.GONE);
+            tvHint.setVisibility(View.VISIBLE);
+            tvHint.setText("💡 Set Firebase & Device ID via the Telegram bot after starting");
         }
     }
 
@@ -235,8 +191,6 @@ public class MainActivity extends AppCompatActivity {
         }
 
         tvLog.setText(logBuffer.toString());
-
-        // Auto-scroll to bottom
         svLog.post(() -> svLog.fullScroll(View.FOCUS_DOWN));
     }
 
