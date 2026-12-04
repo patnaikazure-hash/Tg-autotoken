@@ -71,6 +71,13 @@ public class BotService extends Service {
     private java.util.Set<String> seenInboxKeys = null;
     /** True if first inbox poll hasn't happened yet — need to snapshot existing keys. */
     private boolean inboxNeedsDrain = false;
+
+    /** Persistent log buffer — survives app minimize/reopen. Max 200 lines. */
+    private static final java.util.ArrayDeque<String> logBuffer = new java.util.ArrayDeque<>();
+    private static final int LOG_BUFFER_MAX = 200;
+    public static final String BROADCAST_LOG_HISTORY = "com.tg.autotoken.LOG_HISTORY";
+    public static final String EXTRA_LOG_HISTORY      = "log_history";
+
     private final SimpleDateFormat timeFmt =
             new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
 
@@ -908,9 +915,28 @@ public class BotService extends Service {
 
     private void log(String msg) {
         String line = "[" + timeFmt.format(new Date()) + "] " + msg;
+        // Store in buffer so MainActivity can replay on resume
+        synchronized (logBuffer) {
+            logBuffer.addLast(line);
+            while (logBuffer.size() > LOG_BUFFER_MAX) logBuffer.pollFirst();
+        }
         Intent i = new Intent(BROADCAST_LOG);
         i.putExtra(EXTRA_LOG_MSG, line);
         sendBroadcast(i);
+    }
+
+    /** Called by MainActivity on resume — sends full log history. */
+    public static void replayLog(android.content.Context ctx) {
+        String[] lines;
+        synchronized (logBuffer) {
+            lines = logBuffer.toArray(new String[0]);
+        }
+        if (lines.length == 0) return;
+        StringBuilder sb = new StringBuilder();
+        for (String l : lines) sb.append(l).append("\n");
+        Intent i = new Intent(BROADCAST_LOG_HISTORY);
+        i.putExtra(EXTRA_LOG_HISTORY, sb.toString());
+        ctx.sendBroadcast(i);
     }
 
     private void broadcastState() {

@@ -42,6 +42,13 @@ public class MainActivity extends AppCompatActivity {
                 String msg = intent.getStringExtra(BotService.EXTRA_LOG_MSG);
                 if (msg != null) appendLog(msg);
 
+            } else if (action.equals(BotService.BROADCAST_LOG_HISTORY)) {
+                String history = intent.getStringExtra(BotService.EXTRA_LOG_HISTORY);
+                if (history != null && !history.isEmpty()) {
+                    tvLog.setText("");
+                    appendLog(history.trim());
+                }
+
             } else if (action.equals(BotService.BROADCAST_STATE)) {
                 boolean running   = intent.getBooleanExtra(BotService.EXTRA_RUNNING, false);
                 long    processed = intent.getLongExtra(BotService.EXTRA_PROCESSED, 0);
@@ -60,27 +67,30 @@ public class MainActivity extends AppCompatActivity {
         bindViews();
         restoreFields();
         setupListeners();
-    }
 
-    @Override
-    protected void onResume() {
-        super.onResume();
+        // Register receiver in onCreate so we never miss broadcasts
         IntentFilter filter = new IntentFilter();
         filter.addAction(BotService.BROADCAST_LOG);
+        filter.addAction(BotService.BROADCAST_LOG_HISTORY);
         filter.addAction(BotService.BROADCAST_STATE);
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(receiver, filter);
         }
+    }
 
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // Replay buffered log lines in case service was running before app opened
+        BotService.replayLog(this);
         updateSessionState(config.isSessionRunning(), 0);
     }
 
     @Override
-    protected void onPause() {
-        super.onPause();
+    protected void onDestroy() {
+        super.onDestroy();
         try { unregisterReceiver(receiver); } catch (Exception ignored) { }
     }
 
