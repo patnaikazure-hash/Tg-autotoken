@@ -10,27 +10,41 @@
         android:fillColor="#E94560"
         android:pathData="M34,36 Q34,28 42,28 L66,28 Q74,28 74,36 L74,56 Q74,64 66,64 L42,64 Q34,64 34,56 Z" />
 
-    <!-- Eyes -->
-    <circle android:fillColor="#0F0F1A" android:cx="46" android:cy="44" android:r="5"/>
-    <circle android:fillColor="#0F0F1A" android:cx="62" android:cy="44" android:r="5"/>
-    <circle android:fillColor="#E94560" android:cx="46" android:cy="44" android:r="2.5"/>
-    <circle android:fillColor="#E94560" android:cx="62" android:cy="44" android:r="2.5"/>
+    <!-- Eye left outer (circle r=5 cx=46 cy=44) -->
+    <path
+        android:fillColor="#0F0F1A"
+        android:pathData="M46,39 A5,5 0 1,0 46.001,39 Z" />
+    <!-- Eye right outer (circle r=5 cx=62 cy=44) -->
+    <path
+        android:fillColor="#0F0F1A"
+        android:pathData="M62,39 A5,5 0 1,0 62.001,39 Z" />
+    <!-- Eye left inner (circle r=2.5 cx=46 cy=44) -->
+    <path
+        android:fillColor="#E94560"
+        android:pathData="M46,41.5 A2.5,2.5 0 1,0 46.001,41.5 Z" />
+    <!-- Eye right inner (circle r=2.5 cx=62 cy=44) -->
+    <path
+        android:fillColor="#E94560"
+        android:pathData="M62,41.5 A2.5,2.5 0 1,0 62.001,41.5 Z" />
 
-    <!-- Mouth / antenna -->
+    <!-- Mouth -->
     <path
         android:strokeColor="#0F0F1A"
         android:strokeWidth="2"
         android:fillColor="#00000000"
         android:pathData="M44,55 Q54,60 64,55" />
 
-    <!-- Antenna -->
+    <!-- Antenna stick -->
     <path
         android:strokeColor="#E94560"
         android:strokeWidth="2.5"
         android:pathData="M54,28 L54,22"/>
-    <circle android:fillColor="#E94560" android:cx="54" android:cy="20" android:r="3"/>
+    <!-- Antenna tip (circle r=3 cx=54 cy=20) -->
+    <path
+        android:fillColor="#E94560"
+        android:pathData="M54,17 A3,3 0 1,0 54.001,17 Z" />
 
-    <!-- Body / signal waves -->
+    <!-- Body -->
     <path
         android:strokeColor="#E94560"
         android:strokeWidth="2"
