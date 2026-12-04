@@ -85,7 +85,7 @@ public class BotService extends Service {
         String action = intent != null ? intent.getAction() : null;
 
         if (ACTION_STOP.equals(action)) {
-            stopSession();
+            killService();
             return START_NOT_STICKY;
         }
         if (ACTION_STATUS.equals(action)) {
@@ -105,7 +105,7 @@ public class BotService extends Service {
 
     @Override
     public void onDestroy() {
-        stopSession();
+        killService();
         super.onDestroy();
     }
 
@@ -147,19 +147,27 @@ public class BotService extends Service {
 
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
 
-        log("⏹ Session stopped");
-        updateNotification("⚫ Idle");
+        log("⏹ Session stopped — service still running, tap ▶️ to restart");
+        updateNotification("⚫ Idle — tap ▶️ in Telegram to restart");
         broadcastState();
 
-        if (bot != null) {
+        if (bot != null && !config.getChannelId().isEmpty()) {
             String keyboard = TelegramBot.mainKeyboard(config.getSim(), false);
             bot.sendMessage(config.getChannelId(),
                     "🛑 <b>Session Stopped</b>\n\n"
                   + "📊 Total processed: " + processedCount + "\n"
-                  + "🕐 " + timeFmt.format(new Date()),
+                  + "🕐 " + timeFmt.format(new Date()) + "\n\n"
+                  + "Tap <b>▶️ Start Session</b> to resume.",
                     keyboard);
         }
 
+        // Keep the service alive — only the poll loop stops.
+        // Service shuts down only when the user kills the app or ACTION_STOP is sent.
+    }
+
+    /** Hard-kills the service (called only from notification Stop button or onDestroy). */
+    private void killService() {
+        stopSession();
         stopForeground(true);
         stopSelf();
     }
