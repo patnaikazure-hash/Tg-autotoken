@@ -760,7 +760,7 @@ public class BotService extends Service {
             okhttp3.OkHttpClient client = new okhttp3.OkHttpClient();
 
             // 1. Scan root keys (shallow=true avoids downloading all data)
-            String rootUrl = baseUrl + ".json?shallow=true";
+            String rootUrl = baseUrl + "/.json?shallow=true";
             okhttp3.Request req = new okhttp3.Request.Builder().url(rootUrl).get().build();
             try (okhttp3.Response resp = client.newCall(req).execute()) {
                 if (!resp.isSuccessful() || resp.body() == null) {
