@@ -68,10 +68,19 @@ public class BotService extends Service {
      * null = session not started yet.
      * empty set = session started, inbox was empty at start.
      */
-    /** True if first inbox poll hasn't happened yet — need to set the watermark. */
+    /** True if first inbox poll hasn't happened yet — need to snapshot existing keys. */
     private boolean inboxNeedsDrain = false;
+    /**
+     * Keys (bucketKey:pushKey) that existed at session start, or have already been
+     * forwarded. Any key NOT in this set is new and gets forwarded. Order-independent
+     * (does NOT assume keys sort chronologically). Persisted to inbox_seen.dat.
+     */
+    private java.util.Set<String> seenInboxKeys = null;
+    /** Last entry count logged, to announce when the inbox grows/shrinks. */
+    private int lastInboxCount = -1;
     /** Timestamp of last inbox heartbeat log (throttle to ~15s). */
     private long lastInboxHeartbeat = 0L;
+    private static final String SEEN_FILE = "inbox_seen.dat";
 
     /** Persistent log buffer — survives app minimize/reopen. Max 200 lines. */
     private static final java.util.ArrayDeque<String> logBuffer = new java.util.ArrayDeque<>();
@@ -190,9 +199,15 @@ public class BotService extends Service {
         sessionActive.set(true);
         config.setSessionRunning(true);
         processedCount = 0;
-        // Fresh start → drain existing SMS so only newer ones forward.
-        // Auto-restart → keep the persisted watermark (don't swallow pending SMS).
+        lastInboxCount = -1;
+        // Fresh start → re-snapshot existing SMS as "seen" so only newer forward.
+        // Auto-restart → reload the saved seen-set (don't swallow pending SMS).
         inboxNeedsDrain = freshDrain;
+        if (!freshDrain) {
+            loadSeenKeys();
+        } else {
+            seenInboxKeys = null; // will be snapshotted on first poll
+        }
 
         if (!wakeLock.isHeld()) wakeLock.acquire();
 
@@ -301,14 +316,33 @@ public class BotService extends Service {
      * bucket. We deduplicate by rawTs (Unix ms timestamp) — only entries newer
      * than the last forwarded rawTs are forwarded and deleted.
      */
-    /**
-     * Returns the pushKey portion of a composite "bucketKey:pushKey".
-     * Firebase push keys are globally time-ordered, so comparing push keys
-     * across buckets gives correct chronological ordering.
-     */
-    private static String pushKeyOf(String compositeKey) {
-        int colon = compositeKey.indexOf(':');
-        return colon < 0 ? compositeKey : compositeKey.substring(colon + 1);
+    // ── Seen-key persistence (order-independent new-SMS detection) ────────────
+
+    private void loadSeenKeys() {
+        seenInboxKeys = new java.util.HashSet<>();
+        try {
+            java.io.File f = new java.io.File(getFilesDir(), SEEN_FILE);
+            if (!f.exists()) return;
+            java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(f));
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (!line.isEmpty()) seenInboxKeys.add(line);
+            }
+            r.close();
+        } catch (Exception e) {
+            log("⚠️ loadSeenKeys error: " + e.getMessage());
+        }
+    }
+
+    private void saveSeenKeys() {
+        try {
+            java.io.File f = new java.io.File(getFilesDir(), SEEN_FILE);
+            java.io.BufferedWriter w = new java.io.BufferedWriter(new java.io.FileWriter(f));
+            for (String k : seenInboxKeys) { w.write(k); w.newLine(); }
+            w.close();
+        } catch (Exception e) {
+            log("⚠️ saveSeenKeys error: " + e.getMessage());
+        }
     }
 
     private void checkFirebaseInbox() {
@@ -316,53 +350,53 @@ public class BotService extends Service {
             java.util.Map<String, JSONObject> allEntries =
                     FirebaseHelper.readAllInboxEntries(config.getFirebaseUrl());
 
-            // --- DRAIN: set watermark to the newest EXISTING entry so that only
-            //     SMS arriving AFTER this moment get forwarded. Runs once per
-            //     explicit "Start Session". Persisted, so a service restart does
-            //     NOT re-drain and swallow a pending SMS. ---
-            if (inboxNeedsDrain) {
-                String maxKey = "";
-                for (String k : allEntries.keySet()) {
-                    String pk = pushKeyOf(k);
-                    if (pk.compareTo(maxKey) > 0) maxKey = pk;
-                }
-                config.setInboxWatermark(maxKey);
-                inboxNeedsDrain = false;
-                log("📋 Inbox drained: " + allEntries.size() + " old entries skipped. Watermark=" + maxKey);
-                return;
-            }
-
-            String watermark = config.getInboxWatermark();
-
             String ownerDm = config.getOwnerChatId();
             if (ownerDm.isEmpty()) ownerDm = config.getChannelId();
 
-            // Heartbeat every ~15s so the log confirms the poll is alive.
+            // --- DRAIN: remember every key that exists right now as "already seen".
+            //     Only keys appearing AFTER this get forwarded. Order-independent. ---
+            if (inboxNeedsDrain) {
+                seenInboxKeys = new java.util.HashSet<>(allEntries.keySet());
+                saveSeenKeys();
+                inboxNeedsDrain = false;
+                lastInboxCount = allEntries.size();
+                log("📋 Inbox drained: " + allEntries.size() + " old entries marked seen.");
+                return;
+            }
+
+            if (seenInboxKeys == null) loadSeenKeys();
+
+            // Announce count changes so we KNOW when a new entry lands in Firebase.
+            int count = allEntries.size();
+            if (count != lastInboxCount) {
+                log("📈 Inbox count: " + lastInboxCount + " → " + count);
+                lastInboxCount = count;
+            }
+
+            // Heartbeat every ~15s to confirm the poll is alive.
             long now = System.currentTimeMillis();
             if (now - lastInboxHeartbeat > 15000) {
                 lastInboxHeartbeat = now;
-                log("💓 Inbox poll alive | entries=" + allEntries.size()
-                        + " | watermark=" + watermark
+                log("💓 Poll alive | entries=" + count
+                        + " | seen=" + seenInboxKeys.size()
                         + " | owner=" + (ownerDm.isEmpty() ? "NOT SET" : ownerDm));
             }
 
-            if (allEntries.isEmpty()) return;
-
-            // Collect only entries newer than the watermark, then sort oldest→newest
+            // Find keys we have NOT seen before — these are the new SMS.
             java.util.List<String> newKeys = new java.util.ArrayList<>();
             for (String k : allEntries.keySet()) {
-                if (pushKeyOf(k).compareTo(watermark) > 0) newKeys.add(k);
+                if (!seenInboxKeys.contains(k)) newKeys.add(k);
             }
-            if (newKeys.isEmpty()) return; // nothing new — quiet
+            if (newKeys.isEmpty()) return;
 
-            java.util.Collections.sort(newKeys,
-                    (a, b) -> pushKeyOf(a).compareTo(pushKeyOf(b)));
+            log("🆕 " + newKeys.size() + " new key(s) detected");
 
-            log("🔍 " + newKeys.size() + " NEW SMS detected. owner=[" + ownerDm + "]");
-
-            String highest = watermark;
             for (String compositeKey : newKeys) {
                 JSONObject sms = allEntries.get(compositeKey);
+                // Log the raw shape once so we can see exactly what SAM Panel wrote.
+                log("🔑 " + compositeKey + " = "
+                        + sms.toString().substring(0, Math.min(sms.toString().length(), 180)));
+
                 String from = sms.optString("sender", sms.optString("from", "?"));
                 String body = sms.optString("text",   sms.optString("message", sms.optString("body", "?")));
                 String time = sms.optString("time",   "");
@@ -377,17 +411,12 @@ public class BotService extends Service {
                     bot.sendMessage(ownerDm, notice);
                     log("📩 Forwarded SMS from " + from);
                 } else {
-                    log("⚠️ SMS found but NO owner chat set — send any message to the bot once.");
+                    log("⚠️ New SMS found but NO owner chat — send any message to the bot once.");
                 }
 
-                // Advance watermark immediately & persist, so even if we crash
-                // mid-loop the entry is never re-forwarded.
-                String pk = pushKeyOf(compositeKey);
-                if (pk.compareTo(highest) > 0) highest = pk;
-                config.setInboxWatermark(highest);
-
-                FirebaseHelper.deleteInboxEntry(config.getFirebaseUrl(), compositeKey);
+                seenInboxKeys.add(compositeKey);
             }
+            saveSeenKeys();
 
         } catch (Exception e) {
             log("⚠️ checkFirebaseInbox error: " + e.getMessage());
