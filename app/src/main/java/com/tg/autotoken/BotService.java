@@ -97,11 +97,19 @@ public class BotService extends Service {
             return START_STICKY;
         }
 
-        // Default / ACTION_START — start session if not already active
-        // NOTE: running stays true between Stop/Start (poll loop persists),
-        // so we check sessionActive here, NOT running.
-        if (!sessionActive.get()) {
-            startSession();
+        // ACTION_START (from app tap) or START_STICKY restart (null intent).
+        // Poll loop always starts so the bot can receive button taps.
+        // Session only auto-resumes on START_STICKY restart if it was previously active.
+        if (!running.get()) {
+            boolean wasRunning = intent == null && config.isSessionRunning();
+            if (wasRunning) {
+                // Android killed & restarted us — session was active, so resume it
+                startSession();
+            } else {
+                // Fresh start from app tap (or was stopped) — just start poll loop;
+                // user must tap ▶️ in Telegram to activate the session
+                startPollLoop();
+            }
         }
         return START_STICKY;
     }
@@ -203,6 +211,49 @@ public class BotService extends Service {
     /** Convenience overload — no specific reply target (uses ownerChatId / channel). */
     private void startSession() {
         startSession("");
+    }
+
+    /**
+     * Starts the Telegram poll loop WITHOUT activating SMS processing.
+     * The bot will be online and listening; session starts only when user taps ▶️.
+     * Called on fresh app launch or after a manual stop.
+     */
+    private void startPollLoop() {
+        if (running.get()) return; // already running
+
+        if (!config.isValid()) {
+            log("⚠️ No bot token configured — service idle");
+            updateNotification("⚠️ No bot token — open app to configure");
+            return;
+        }
+
+        if (executor == null || executor.isShutdown()) {
+            executor = Executors.newSingleThreadExecutor();
+        }
+        bot = new TelegramBot(config.getBotToken());
+        running.set(true);
+        // Acquire wakelock so we can receive Telegram updates even with screen off
+        if (!wakeLock.isHeld()) wakeLock.acquire();
+
+        updateNotification("⚫ Idle — tap ▶️ in Telegram to start");
+        log("🔄 Poll loop started — waiting for ▶️ Start Session");
+        broadcastState();
+
+        // Send idle menu to owner DM so user can see ▶️ button
+        final String ownerDm = config.getOwnerChatId();
+        if (!ownerDm.isEmpty()) {
+            final long snap = processedCount;
+            executor.submit(() -> {
+                bot.sendMessage(ownerDm,
+                        TelegramBot.buildMenuText(
+                                config.getFirebaseUrl(), config.getDeviceId(),
+                                config.getChannelId(),
+                                config.getSim(), false, snap),
+                        TelegramBot.mainKeyboard(config.getSim(), false));
+            });
+        }
+
+        executor.submit(this::pollLoop);
     }
 
     private void stopSession() {
