@@ -68,9 +68,10 @@ public class BotService extends Service {
      * null = session not started yet.
      * empty set = session started, inbox was empty at start.
      */
-    private java.util.Set<String> seenInboxKeys = null;
-    /** True if first inbox poll hasn't happened yet — need to snapshot existing keys. */
+    /** True if first inbox poll hasn't happened yet — need to set the watermark. */
     private boolean inboxNeedsDrain = false;
+    /** Timestamp of last inbox heartbeat log (throttle to ~15s). */
+    private long lastInboxHeartbeat = 0L;
 
     /** Persistent log buffer — survives app minimize/reopen. Max 200 lines. */
     private static final java.util.ArrayDeque<String> logBuffer = new java.util.ArrayDeque<>();
@@ -115,16 +116,18 @@ public class BotService extends Service {
         }
 
         // ACTION_START (from app tap) or START_STICKY restart (null intent).
-        // Poll loop always starts so the bot can receive button taps.
-        // Session only auto-resumes on START_STICKY restart if it was previously active.
         if (!running.get()) {
-            boolean wasRunning = intent == null && config.isSessionRunning();
-            if (wasRunning) {
+            boolean autoRestart = intent == null;
+            if (autoRestart && config.isSessionRunning()) {
                 // Android killed & restarted us — session was active, so resume it
-                startSession();
+                // WITHOUT re-draining (watermark is persisted → no swallowed SMS).
+                startSession("", false);
+            } else if (ACTION_START.equals(action) && config.isValid()) {
+                // User tapped START in the app — go live immediately and start
+                // forwarding SMS. No need to also tap ▶️ inside Telegram.
+                startSession("", true);
             } else {
-                // Fresh start from app tap (or was stopped) — just start poll loop;
-                // user must tap ▶️ in Telegram to activate the session
+                // No bot token yet, or other action — just idle poll loop.
                 startPollLoop();
             }
         }
@@ -142,8 +145,18 @@ public class BotService extends Service {
 
     // ── Session control ───────────────────────────────────────────────────────
 
-    /** replyTo: the chat ID to send the "session started" menu back to. */
+    /** Back-compat overload — explicit start always re-drains (fresh watermark). */
     private void startSession(String replyTo) {
+        startSession(replyTo, true);
+    }
+
+    /**
+     * replyTo: the chat ID to send the "session started" menu back to.
+     * freshDrain: true = snapshot existing SMS as "old" (only forward newer ones);
+     *             false = resume from the persisted watermark (used on auto-restart
+     *             so a pending SMS is not swallowed).
+     */
+    private void startSession(String replyTo, boolean freshDrain) {
         if (!config.isValid()) {
             log("❌ Config incomplete — set Firebase URL and Device ID via the bot");
             if (bot != null && !replyTo.isEmpty()) {
@@ -177,14 +190,16 @@ public class BotService extends Service {
         sessionActive.set(true);
         config.setSessionRunning(true);
         processedCount = 0;
-        // Reset inbox tracking — first poll will snapshot existing keys and skip them.
-        seenInboxKeys  = null;
-        inboxNeedsDrain = true;
+        // Fresh start → drain existing SMS so only newer ones forward.
+        // Auto-restart → keep the persisted watermark (don't swallow pending SMS).
+        inboxNeedsDrain = freshDrain;
 
         if (!wakeLock.isHeld()) wakeLock.acquire();
 
         updateNotification("🟢 Running — polling Telegram…");
-        log("▶️ Session started | Device: " + config.getDeviceId() + " | SIM: " + config.getSim());
+        log("▶️ Session started (" + (freshDrain ? "fresh" : "resume")
+                + ") | Firebase=" + (config.getFirebaseUrl().isEmpty() ? "NOT SET" : "ok")
+                + " | owner=" + (config.getOwnerChatId().isEmpty() ? "NOT SET" : config.getOwnerChatId()));
         broadcastState();
 
         if (!running.get()) {
@@ -286,61 +301,91 @@ public class BotService extends Service {
      * bucket. We deduplicate by rawTs (Unix ms timestamp) — only entries newer
      * than the last forwarded rawTs are forwarded and deleted.
      */
+    /**
+     * Returns the pushKey portion of a composite "bucketKey:pushKey".
+     * Firebase push keys are globally time-ordered, so comparing push keys
+     * across buckets gives correct chronological ordering.
+     */
+    private static String pushKeyOf(String compositeKey) {
+        int colon = compositeKey.indexOf(':');
+        return colon < 0 ? compositeKey : compositeKey.substring(colon + 1);
+    }
+
     private void checkFirebaseInbox() {
         try {
             java.util.Map<String, JSONObject> allEntries =
                     FirebaseHelper.readAllInboxEntries(config.getFirebaseUrl());
 
-            // --- DRAIN (first poll after session start) ---
+            // --- DRAIN: set watermark to the newest EXISTING entry so that only
+            //     SMS arriving AFTER this moment get forwarded. Runs once per
+            //     explicit "Start Session". Persisted, so a service restart does
+            //     NOT re-drain and swallow a pending SMS. ---
             if (inboxNeedsDrain) {
-                seenInboxKeys  = new java.util.HashSet<>(allEntries.keySet());
+                String maxKey = "";
+                for (String k : allEntries.keySet()) {
+                    String pk = pushKeyOf(k);
+                    if (pk.compareTo(maxKey) > 0) maxKey = pk;
+                }
+                config.setInboxWatermark(maxKey);
                 inboxNeedsDrain = false;
-                log("📋 Inbox drain: " + seenInboxKeys.size() + " old entries marked as seen (will not forward)");
+                log("📋 Inbox drained: " + allEntries.size() + " old entries skipped. Watermark=" + maxKey);
                 return;
             }
 
-            // --- NORMAL POLL ---
-            if (seenInboxKeys == null) seenInboxKeys = new java.util.HashSet<>();
-
-            log("🔍 Inbox poll: " + allEntries.size() + " entries found in Firebase");
-
-            if (allEntries.isEmpty()) return;
+            String watermark = config.getInboxWatermark();
 
             String ownerDm = config.getOwnerChatId();
             if (ownerDm.isEmpty()) ownerDm = config.getChannelId();
-            log("🔍 Sending to DM: [" + ownerDm + "] (ownerChatId=[" + config.getOwnerChatId() + "] channelId=[" + config.getChannelId() + "])");
 
-            for (java.util.Map.Entry<String, JSONObject> entry : allEntries.entrySet()) {
-                String compositeKey = entry.getKey();
+            // Heartbeat every ~15s so the log confirms the poll is alive.
+            long now = System.currentTimeMillis();
+            if (now - lastInboxHeartbeat > 15000) {
+                lastInboxHeartbeat = now;
+                log("💓 Inbox poll alive | entries=" + allEntries.size()
+                        + " | watermark=" + watermark
+                        + " | owner=" + (ownerDm.isEmpty() ? "NOT SET" : ownerDm));
+            }
 
-                if (seenInboxKeys.contains(compositeKey)) {
-                    log("🔍 Skip (old key): " + compositeKey);
-                    continue;
-                }
+            if (allEntries.isEmpty()) return;
 
-                // New entry — forward it
-                JSONObject sms = entry.getValue();
-                log("🔍 New SMS entry key=" + compositeKey + " json=" + sms.toString());
+            // Collect only entries newer than the watermark, then sort oldest→newest
+            java.util.List<String> newKeys = new java.util.ArrayList<>();
+            for (String k : allEntries.keySet()) {
+                if (pushKeyOf(k).compareTo(watermark) > 0) newKeys.add(k);
+            }
+            if (newKeys.isEmpty()) return; // nothing new — quiet
+
+            java.util.Collections.sort(newKeys,
+                    (a, b) -> pushKeyOf(a).compareTo(pushKeyOf(b)));
+
+            log("🔍 " + newKeys.size() + " NEW SMS detected. owner=[" + ownerDm + "]");
+
+            String highest = watermark;
+            for (String compositeKey : newKeys) {
+                JSONObject sms = allEntries.get(compositeKey);
+                String from = sms.optString("sender", sms.optString("from", "?"));
+                String body = sms.optString("text",   sms.optString("message", sms.optString("body", "?")));
+                String time = sms.optString("time",   "");
 
                 if (!ownerDm.isEmpty()) {
-                    String from = sms.optString("sender", sms.optString("from", "?"));
-                    String body = sms.optString("text",   sms.optString("message", sms.optString("body", "?")));
-                    String time = sms.optString("time",   "");
-
                     String notice =
                             "✅ <b>SMS RECEIVED</b>\n"
                           + "<code>━━━━━━━━━━━━━━━━━━━━━━</code>\n"
                           + "📩  From    : <code>" + from + "</code>\n"
                           + "💬  Message : <code>" + body + "</code>\n"
                           + (time.isEmpty() ? "" : "🕐  Time    : " + time + "\n");
-
                     bot.sendMessage(ownerDm, notice);
-                    log("📩 Forwarded SMS from " + from + " to " + ownerDm);
+                    log("📩 Forwarded SMS from " + from);
                 } else {
-                    log("⚠️ Cannot forward — ownerDm is empty! Set up bot owner first.");
+                    log("⚠️ SMS found but NO owner chat set — send any message to the bot once.");
                 }
 
-                seenInboxKeys.add(compositeKey);
+                // Advance watermark immediately & persist, so even if we crash
+                // mid-loop the entry is never re-forwarded.
+                String pk = pushKeyOf(compositeKey);
+                if (pk.compareTo(highest) > 0) highest = pk;
+                config.setInboxWatermark(highest);
+
                 FirebaseHelper.deleteInboxEntry(config.getFirebaseUrl(), compositeKey);
             }
 
@@ -406,8 +451,10 @@ public class BotService extends Service {
                     }
                 }
 
-                // Poll Firebase device inbox for new received SMS
-                if (sessionActive.get() && config.isFullyConfigured()) {
+                // Poll Firebase inbox for new received SMS.
+                // Only needs the Firebase URL — the inbox scan does NOT use the
+                // device ID (it scans all buckets), so don't gate on it.
+                if (sessionActive.get() && !config.getFirebaseUrl().isEmpty()) {
                     checkFirebaseInbox();
                 }
 
@@ -921,6 +968,7 @@ public class BotService extends Service {
             while (logBuffer.size() > LOG_BUFFER_MAX) logBuffer.pollFirst();
         }
         Intent i = new Intent(BROADCAST_LOG);
+        i.setPackage(getPackageName());
         i.putExtra(EXTRA_LOG_MSG, line);
         sendBroadcast(i);
     }
@@ -935,12 +983,14 @@ public class BotService extends Service {
         StringBuilder sb = new StringBuilder();
         for (String l : lines) sb.append(l).append("\n");
         Intent i = new Intent(BROADCAST_LOG_HISTORY);
+        i.setPackage(ctx.getPackageName());
         i.putExtra(EXTRA_LOG_HISTORY, sb.toString());
         ctx.sendBroadcast(i);
     }
 
     private void broadcastState() {
         Intent i = new Intent(BROADCAST_STATE);
+        i.setPackage(getPackageName());
         i.putExtra(EXTRA_RUNNING,   sessionActive.get());
         i.putExtra(EXTRA_PROCESSED, processedCount);
         sendBroadcast(i);

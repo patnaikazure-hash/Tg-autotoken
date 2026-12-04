@@ -45,7 +45,7 @@ public class MainActivity extends AppCompatActivity {
             } else if (action.equals(BotService.BROADCAST_LOG_HISTORY)) {
                 String history = intent.getStringExtra(BotService.EXTRA_LOG_HISTORY);
                 if (history != null && !history.isEmpty()) {
-                    tvLog.setText("");
+                    logBuffer.setLength(0);
                     appendLog(history.trim());
                 }
 

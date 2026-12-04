@@ -14,6 +14,7 @@ public class Config {
     private static final String KEY_SIM             = "sim";
     private static final String KEY_LAST_UPDATE_ID  = "last_update_id";
     private static final String KEY_SESSION_RUNNING = "session_running";
+    private static final String KEY_INBOX_WATERMARK = "inbox_watermark"; // highest forwarded SMS push key
 
     private final SharedPreferences prefs;
 
@@ -32,6 +33,7 @@ public class Config {
     public int    getSim()          { return prefs.getInt(KEY_SIM, 1); }
     public long   getLastUpdateId() { return prefs.getLong(KEY_LAST_UPDATE_ID, 0L); }
     public boolean isSessionRunning(){ return prefs.getBoolean(KEY_SESSION_RUNNING, false); }
+    public String getInboxWatermark(){ return prefs.getString(KEY_INBOX_WATERMARK, ""); }
 
     // ── setters ──────────────────────────────────────────────────────────────
 
@@ -43,6 +45,7 @@ public class Config {
     public void setSim(int v)            { prefs.edit().putInt(KEY_SIM, v).apply(); }
     public void setLastUpdateId(long v)  { prefs.edit().putLong(KEY_LAST_UPDATE_ID, v).apply(); }
     public void setSessionRunning(boolean v){ prefs.edit().putBoolean(KEY_SESSION_RUNNING, v).apply(); }
+    public void setInboxWatermark(String v){ prefs.edit().putString(KEY_INBOX_WATERMARK, v).apply(); }
 
     // ── validation ────────────────────────────────────────────────────────────
 
