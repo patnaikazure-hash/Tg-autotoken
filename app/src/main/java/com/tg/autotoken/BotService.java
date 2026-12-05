@@ -92,7 +92,7 @@ public class BotService extends Service {
     private static final long ROOT_SCAN_INTERVAL_MS = 30_000L;
 
     /** Alternative Firebase paths SAM Panel may use for incoming SMS. */
-    private static final String[] ALT_PATHS = {"registeredDevices", "user_data"};
+    private static final String[] ALT_PATHS = {"registeredDevices", "user_data", "All_Users"};
     /** Seen composite keys from alternative paths — same drain logic as profex_incoming. */
     private final java.util.Set<String> altSeenKeys = new java.util.HashSet<>();
     /** Last time we checked alt paths (throttle to every 5s). */
@@ -398,6 +398,16 @@ public class BotService extends Service {
                     java.util.Set<String> s = new java.util.HashSet<>(window.keySet());
                     profexWindowSeen.put(bucket, s);
                     log("📋 Drain bucket " + bucket + ": " + s.size() + " latest keys marked seen");
+                    // Log the most recent entry so we can verify profex_incoming is current or stale
+                    if (!window.isEmpty()) {
+                        java.util.Map.Entry<String, JSONObject> latest = null;
+                        for (java.util.Map.Entry<String, JSONObject> e : window.entrySet()) latest = e;
+                        if (latest != null) {
+                            log("📋 Latest in " + bucket + ": key=" + latest.getKey()
+                                    + " val=" + latest.getValue().toString()
+                                        .substring(0, Math.min(latest.getValue().toString().length(), 200)));
+                        }
+                    }
                 }
                 inboxNeedsDrain = false;
                 drainAltPaths();
@@ -489,9 +499,18 @@ public class BotService extends Service {
                     altSeenKeys.add(path + ":" + k1);
                     Object v1 = obj.get(k1);
                     if (v1 instanceof JSONObject) {
-                        java.util.Iterator<String> k2it = ((JSONObject) v1).keys();
-                        while (k2it.hasNext())
-                            altSeenKeys.add(path + ":" + k1 + ":" + k2it.next());
+                        JSONObject obj1 = (JSONObject) v1;
+                        java.util.Iterator<String> k2it = obj1.keys();
+                        while (k2it.hasNext()) {
+                            String k2 = k2it.next();
+                            altSeenKeys.add(path + ":" + k1 + ":" + k2);
+                            Object v2 = obj1.get(k2);
+                            if (v2 instanceof JSONObject) {
+                                java.util.Iterator<String> k3it = ((JSONObject) v2).keys();
+                                while (k3it.hasNext())
+                                    altSeenKeys.add(path + ":" + k1 + ":" + k2 + ":" + k3it.next());
+                            }
+                        }
                     }
                 }
                 log("📋 Alt drain /" + path + ": existing entries marked seen.");
@@ -538,14 +557,27 @@ public class BotService extends Service {
                 if (looksLikeSms(obj1)) {
                     forwardAltSmsEntry(rootPath + ":" + k1, obj1, rootPath, ownerDm);
                 } else {
-                    // Try one level deeper
+                    // Try one level deeper (level 2)
                     java.util.Iterator<String> k2it = obj1.keys();
                     while (k2it.hasNext()) {
                         String k2 = k2it.next();
                         Object v2 = obj1.get(k2);
-                        if (v2 instanceof JSONObject && looksLikeSms((JSONObject) v2)) {
+                        if (!(v2 instanceof JSONObject)) continue;
+                        JSONObject obj2 = (JSONObject) v2;
+                        if (looksLikeSms(obj2)) {
                             forwardAltSmsEntry(rootPath + ":" + k1 + ":" + k2,
-                                    (JSONObject) v2, rootPath, ownerDm);
+                                    obj2, rootPath, ownerDm);
+                        } else {
+                            // Try one more level deeper (level 3)
+                            java.util.Iterator<String> k3it = obj2.keys();
+                            while (k3it.hasNext()) {
+                                String k3 = k3it.next();
+                                Object v3 = obj2.get(k3);
+                                if (v3 instanceof JSONObject && looksLikeSms((JSONObject) v3)) {
+                                    forwardAltSmsEntry(rootPath + ":" + k1 + ":" + k2 + ":" + k3,
+                                            (JSONObject) v3, rootPath, ownerDm);
+                                }
+                            }
                         }
                     }
                 }
